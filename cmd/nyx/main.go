@@ -1,16 +1,24 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 
+	"nyx/internal/diff"
+	"nyx/internal/digest"
+	"nyx/internal/handoff"
+	"nyx/internal/manifest"
+	"nyx/internal/obs"
 	"nyx/internal/profile"
 	"nyx/internal/runner"
 	"nyx/internal/scope"
@@ -18,7 +26,7 @@ import (
 	"nyx/internal/worker"
 )
 
-const version = "0.3.0-dev"
+const version = "0.4.0-dev"
 
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "__worker" {
@@ -35,6 +43,12 @@ func cliMain(args []string) int {
 	switch args[0] {
 	case "run":
 		return cmdRun(args[1:])
+	case "digest":
+		return cmdDigest(args[1:])
+	case "diff":
+		return cmdDiff(args[1:])
+	case "handoff":
+		return cmdHandoff(args[1:])
 	case "version":
 		fmt.Println("nyx", version)
 		return 0
@@ -47,7 +61,10 @@ func cliMain(args []string) int {
 func usage() {
 	fmt.Fprintln(os.Stderr, `nyx — reproducible security triage
 
-  nyx run --profile FILE --scope FILE --target PATH_OR_URL --out DIR [--name NAME]
+  nyx run --profile FILE --scope FILE --target PATH_OR_URL --out DIR [--name NAME] [--handoff NAME]
+	nyx digest RUN_DIR [--profile PROFILE] [--baseline BASELINE_DIR] [--max-bytes N] [--max-parts N]
+  nyx diff RUN_A RUN_B
+  nyx handoff NAME RUN_DIR
   nyx version`)
 }
 
@@ -58,6 +75,7 @@ func cmdRun(args []string) int {
 	targetPath := fs.String("target", "", "file path (elf/pe) or URL (web)")
 	targetName := fs.String("name", "", "stable name for the target")
 	outDir := fs.String("out", "", "run output directory (must be empty or absent)")
+	handoffName := fs.String("handoff", "", "handoff name from ~/.config/nyx/handoffs.yaml")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -65,9 +83,6 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "run: --profile, --scope, --target, --out required")
 		return 1
 	}
-
-	// Design: no resume; a finished run is never edited. Refuse a populated
-	// output directory before doing any work.
 	if entries, rerr := os.ReadDir(*outDir); rerr == nil && len(entries) > 0 {
 		fmt.Fprintf(os.Stderr, "run: output directory %q is not empty; use a fresh directory\n", *outDir)
 		return 3
@@ -83,7 +98,6 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 3
 	}
-
 	t, err := buildTarget(p.TargetKind, *targetPath, *targetName)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -107,11 +121,218 @@ func cmdRun(args []string) int {
 		return code
 	}
 	fmt.Printf("run %s: %s\n", *outDir, m.Status)
+
+	if *handoffName != "" {
+		if herr := runHandoff(*handoffName, *outDir, s.DataPolicy == scope.LocalOnly); herr != nil {
+			fmt.Fprintln(os.Stderr, "handoff:", herr)
+		}
+	}
 	return code
 }
+func cmdDigest(args []string) int {
+	fs := flag.NewFlagSet("digest", flag.ContinueOnError)
+	baselineDir := fs.String("baseline", "", "optional baseline run for changes-first ordering")
+	profilePath := fs.String("profile", "", "optional profile YAML; supplies digest_max_bytes/max_parts defaults")
+	maxBytes := fs.Int("max-bytes", 0, "max bytes per part (overrides profile)")
+	maxParts := fs.Int("max-parts", 0, "max number of parts (overrides profile)")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "digest: RUN_DIR required")
+		return 1
+	}
+	runDir := fs.Arg(0)
 
-// buildTarget normalizes --target according to the profile's target kind.
-// Web: a URL (scheme optional, defaults to https). Binary: a local file path.
+	r, err := loadRun(runDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	// Precedence: explicit flag > profile > built-in default (1200 / 1).
+	opts := digest.Options{MaxBytes: 1200, MaxParts: 1}
+	if *profilePath != "" {
+		p, perr := profile.Load(*profilePath)
+		if perr != nil {
+			fmt.Fprintln(os.Stderr, perr)
+			return 1
+		}
+		opts.MaxBytes = p.Limits.DigestMaxBytes
+		opts.MaxParts = p.Limits.DigestMaxParts
+	}
+	if *maxBytes > 0 {
+		opts.MaxBytes = *maxBytes
+	}
+	if *maxParts > 0 {
+		opts.MaxParts = *maxParts
+	}
+
+	if *baselineDir != "" {
+		br, berr := loadRun(*baselineDir)
+		if berr != nil {
+			fmt.Fprintln(os.Stderr, berr)
+			return 1
+		}
+		opts.Baseline = map[string]obs.Observation{}
+		for _, o := range br.Observations {
+			opts.Baseline[o.ID] = o
+		}
+	}
+
+	parts, err := digest.Build(r.Manifest, r.Observations, opts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := digest.WriteParts(runDir, parts); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("wrote %d digest part(s) to %s/digest/\n", len(parts), runDir)
+	return 0
+}
+
+func cmdDiff(args []string) int {
+	if len(args) < 2 {
+		fmt.Fprintln(os.Stderr, "diff: RUN_A RUN_B required")
+		return 1
+	}
+	a, err := loadRun(args[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	b, err := loadRun(args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	res, err := diff.Compare(a, b)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	printDiff(res)
+	return 0
+}
+
+func printDiff(res *diff.Result) {
+	fmt.Printf("added:   %d\n", len(res.Added))
+	for _, o := range res.Added {
+		fmt.Printf("  + %s %s [%s] %s\n", o.ID, o.Rule, o.Identity, o.Subject)
+	}
+	fmt.Printf("removed: %d\n", len(res.Removed))
+	for _, o := range res.Removed {
+		fmt.Printf("  - %s %s [%s] %s\n", o.ID, o.Rule, o.Identity, o.Subject)
+	}
+	fmt.Printf("changed: %d\n", len(res.Changed))
+	for _, c := range res.Changed {
+		fmt.Printf("  ~ %s %s [%s] %s\n", c.ID, c.New.Rule, c.New.Identity, c.New.Subject)
+	}
+	fmt.Printf("unknown: %d\n", len(res.Unknown))
+	for _, id := range res.Unknown {
+		fmt.Printf("  ? %s\n", id)
+	}
+}
+
+func cmdHandoff(args []string) int {
+	if len(args) < 2 {
+		fmt.Fprintln(os.Stderr, "handoff: NAME RUN_DIR required")
+		return 1
+	}
+	name, runDir := args[0], args[1]
+	// Standalone handoff cannot read the scope; default conservative.
+	localOnly := os.Getenv("NYX_ALLOW_CLOUD") != "1"
+	if err := runHandoff(name, runDir, localOnly); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func runHandoff(name, runDir string, localOnly bool) error {
+	cfg, err := handoff.LoadConfig()
+	if err != nil {
+		return err
+	}
+	entry, ok := cfg.Handoffs[name]
+	if !ok {
+		return fmt.Errorf("unknown handoff %q", name)
+	}
+	parts, err := findDigestParts(runDir)
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return fmt.Errorf("no digest parts in %s", runDir)
+	}
+	return entry.Run(parts, localOnly)
+}
+
+func findDigestParts(runDir string) ([]string, error) {
+	dir := filepath.Join(runDir, "digest")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			out = append(out, filepath.Join(dir, e.Name()))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func loadRun(dir string) (*diff.Run, error) {
+	m, err := loadManifest(dir)
+	if err != nil {
+		return nil, err
+	}
+	oo, err := loadObservations(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &diff.Run{Dir: dir, Manifest: m, Observations: oo}, nil
+}
+
+func loadManifest(dir string) (*manifest.Manifest, error) {
+	f, err := os.Open(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var m manifest.Manifest
+	if err := json.NewDecoder(f).Decode(&m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func loadObservations(dir string) ([]obs.Observation, error) {
+	f, err := os.Open(filepath.Join(dir, "observations.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []obs.Observation
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		var o obs.Observation
+		if err := json.Unmarshal(sc.Bytes(), &o); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, sc.Err()
+}
+
 func buildTarget(kind target.Kind, raw, name string) (target.Target, error) {
 	switch kind {
 	case target.KindWeb:
@@ -128,19 +349,11 @@ func buildTarget(kind target.Kind, raw, name string) (target.Target, error) {
 		if name == "" {
 			name = u.Hostname()
 		}
-		return target.Target{
-			Kind:   kind,
-			Name:   name,
-			Origin: u.Scheme + "://" + u.Host,
-		}, nil
+		return target.Target{Kind: kind, Name: name, Origin: u.Scheme + "://" + u.Host}, nil
 	default:
 		if name == "" {
 			name = filepath.Base(raw)
 		}
-		return target.Target{
-			Kind: kind,
-			Name: name,
-			Path: raw,
-		}, nil
+		return target.Target{Kind: kind, Name: name, Path: raw}, nil
 	}
 }

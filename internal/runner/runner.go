@@ -12,11 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"nyx/internal/analyze"
 	"nyx/internal/artifact"
 	"nyx/internal/capture"
+	"nyx/internal/digest"
 	"nyx/internal/manifest"
 	"nyx/internal/netbound"
 	"nyx/internal/obs"
@@ -44,8 +46,15 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	}
 	store := artifact.New(r.cfg.RunDir)
 
-	cl, err := r.resolveClosure()
 	policy, err := netbound.NewPolicy(r.cfg.Scope.AllowedNets)
+	if err != nil {
+		return nil, 3, err
+	}
+	identities, err := resolveIdentities(r.cfg.Scope)
+	if err != nil {
+		return nil, 3, err
+	}
+	cl, err := r.resolveClosure()
 	if err != nil {
 		return nil, 3, err
 	}
@@ -56,25 +65,37 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	var targetIdentity string
 
 	for _, c := range cl.capturers {
-		rec, err := c.Capture(ctx, capture.Input{
-			Target:  r.cfg.Target,
-			Scope:   r.cfg.Scope,
-			Policy:  policy,
-			Store:   store,
-			Records: records,
+		rec, cerr := c.Capture(ctx, capture.Input{
+			Target:        r.cfg.Target,
+			Scope:         r.cfg.Scope,
+			Policy:        policy,
+			Store:         store,
+			Records:       records,
+			Identities:    identities,
+			RatePerMinute: r.cfg.Profile.Limits.RatePerMinute,
 		})
-		if err != nil {
+		if cerr != nil {
 			captureResults[c.Name()] = manifest.StageResult{
 				Stage: c.Name(), Kind: manifest.KindCapture,
-				Status: manifest.Failed, Reason: err.Error(),
+				Status: manifest.Failed, Reason: cerr.Error(),
 				Determinism: manifest.Determinism(c.Determinism()),
+				AutoAdded:   cl.autoAdded[c.Name()],
 			}
 			continue
 		}
 		records[c.Name()] = rec
+		status := manifest.Complete
+		switch rec.Status {
+		case "partial":
+			status = manifest.Partial
+		case "skipped":
+			status = manifest.Skipped
+		case "failed":
+			status = manifest.Failed
+		}
 		captureResults[c.Name()] = manifest.StageResult{
 			Stage: c.Name(), Kind: manifest.KindCapture,
-			Status:      manifest.Complete,
+			Status: status, Reason: rec.Notes,
 			Determinism: manifest.Determinism(c.Determinism()),
 			AutoAdded:   cl.autoAdded[c.Name()],
 		}
@@ -123,7 +144,24 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		allObs = append(allObs, workerObs...)
 	}
 
+	// Mask identity secrets in observation values only (D-05).
+	identitySecrets := map[string][]string{}
+	for _, id := range identities {
+		identitySecrets[id.Name] = id.Secrets
+	}
+	for i := range allObs {
+		if allObs[i].Identity == "anonymous" {
+			continue
+		}
+		secrets, ok := identitySecrets[allObs[i].Identity]
+		if !ok || len(secrets) == 0 {
+			continue
+		}
+		allObs[i].Value = maskValue(allObs[i].Value, secrets)
+	}
+
 	obs.Sort(allObs)
+	allObs = dedupeObservations(allObs)
 	if maxObs := r.cfg.Profile.Limits.MaxObservations; maxObs > 0 && len(allObs) > maxObs {
 		allObs = allObs[:maxObs]
 		for k, v := range analyzeResults {
@@ -139,7 +177,7 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		return nil, 1, err
 	}
 
-	// --- manifest last ---
+	// --- manifest ---
 	m := &manifest.Manifest{
 		Schema:     manifest.SchemaVersion,
 		NyxVersion: r.cfg.NyxVersion,
@@ -168,6 +206,14 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 
 	if err := manifest.WriteAtomic(r.cfg.RunDir, m); err != nil {
 		return nil, 1, err
+	}
+
+	// --- digest (derived, after manifest) ---
+	if parts, derr := digest.Build(m, allObs, digest.Options{
+		MaxBytes: r.cfg.Profile.Limits.DigestMaxBytes,
+		MaxParts: r.cfg.Profile.Limits.DigestMaxParts,
+	}); derr == nil {
+		_ = digest.WriteParts(r.cfg.RunDir, parts)
 	}
 
 	code := 0
@@ -205,7 +251,7 @@ func (r *Runner) runAnalyzer(ctx context.Context, name string) ([]obs.Observatio
 	total := 0
 
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, rerr := reader.ReadBytes('\n')
 		total += len(line)
 		if total > maxBytes {
 			cmd.Process.Kill()
@@ -214,20 +260,20 @@ func (r *Runner) runAnalyzer(ctx context.Context, name string) ([]obs.Observatio
 		}
 		if len(line) > 0 {
 			var o obs.Observation
-			if err := json.Unmarshal(line, &o); err != nil {
+			if jerr := json.Unmarshal(line, &o); jerr != nil {
 				cmd.Process.Kill()
 				cmd.Wait()
-				return nil, manifest.Failed, "invalid json: " + err.Error()
+				return nil, manifest.Failed, "invalid json: " + jerr.Error()
 			}
 			out = append(out, o)
 		}
-		if err == io.EOF {
+		if rerr == io.EOF {
 			break
 		}
-		if err != nil {
+		if rerr != nil {
 			cmd.Process.Kill()
 			cmd.Wait()
-			return nil, manifest.Failed, err.Error()
+			return nil, manifest.Failed, rerr.Error()
 		}
 	}
 
@@ -267,7 +313,6 @@ func (r *Runner) resolveClosure() (*closure, error) {
 		cl.analyzers = append(cl.analyzers, a)
 	}
 
-	// Recursive closure of captures.
 	var visit func(name string)
 	visit = func(name string) {
 		if needCaptures[name] {
@@ -287,7 +332,6 @@ func (r *Runner) resolveClosure() (*closure, error) {
 		}
 	}
 
-	// Topological order over the capture set.
 	names := make([]string, 0, len(needCaptures))
 	for n := range needCaptures {
 		names = append(names, n)
@@ -367,4 +411,92 @@ func writeObservations(dir string, oo []obs.Observation) error {
 		}
 	}
 	return nil
+}
+
+func resolveIdentities(s *scope.Scope) ([]capture.ResolvedIdentity, error) {
+	var out []capture.ResolvedIdentity
+	for _, id := range s.Identities {
+		ri := capture.ResolvedIdentity{
+			Name:   id.Name,
+			Check:  id.Check,
+			Header: map[string]string{},
+		}
+		for k, ref := range id.Header {
+			v, err := scope.ResolveSecret(ref)
+			if err != nil {
+				return nil, fmt.Errorf("identity %q header %s: %w", id.Name, k, err)
+			}
+			ri.Header[k] = v
+			ri.Secrets = append(ri.Secrets, v)
+			for _, tok := range strings.Fields(v) {
+				if len(tok) >= scope.MinSecretLength {
+					ri.Secrets = append(ri.Secrets, tok)
+				}
+			}
+		}
+		out = append(out, ri)
+	}
+	return out, nil
+}
+
+func maskValue(v any, secrets []string) any {
+	switch x := v.(type) {
+	case string:
+		for _, s := range secrets {
+			x = strings.ReplaceAll(x, s, "<redacted>")
+		}
+		return x
+	case []any:
+		for i := range x {
+			x[i] = maskValue(x[i], secrets)
+		}
+		return x
+	case map[string]any:
+		for k := range x {
+			x[k] = maskValue(x[k], secrets)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func dedupeObservations(oo []obs.Observation) []obs.Observation {
+	if len(oo) < 2 {
+		return oo
+	}
+	out := make([]obs.Observation, 0, len(oo))
+	for _, o := range oo {
+		if len(out) > 0 && out[len(out)-1].ID == o.ID {
+			last := &out[len(out)-1]
+			last.Evidence = append(last.Evidence, o.Evidence...)
+			continue
+		}
+		out = append(out, o)
+	}
+	for i := range out {
+		out[i].Evidence = sortAndDedupeEvidence(out[i].Evidence)
+	}
+	return out
+}
+
+func sortAndDedupeEvidence(ev []obs.Evidence) []obs.Evidence {
+	if len(ev) < 2 {
+		return ev
+	}
+	sort.SliceStable(ev, func(i, j int) bool {
+		if ev[i].Artifact != ev[j].Artifact {
+			return ev[i].Artifact < ev[j].Artifact
+		}
+		return ev[i].Locator < ev[j].Locator
+	})
+	out := ev[:1]
+	for i := 1; i < len(ev); i++ {
+		if ev[i].Artifact == out[len(out)-1].Artifact &&
+			ev[i].Locator == out[len(out)-1].Locator {
+			continue
+		}
+		out = append(out, ev[i])
+	}
+	return out
 }

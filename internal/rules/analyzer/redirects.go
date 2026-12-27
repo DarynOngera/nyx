@@ -30,9 +30,16 @@ func (Redirects) Analyze(ctx context.Context, in analyze.Artifacts, emit func(ob
 		if !ok {
 			continue
 		}
-		if i == 0 {
-			continue // first hop is the initial request, not a redirect
+		status, _ := m["status"].(float64)
+		loc, _ := m["location"].(string)
+		errStr, _ := m["error"].(string)
+
+		isRedirect := status >= 300 && status < 400 && loc != ""
+		hasError := errStr != ""
+		if !isRedirect && !hasError {
+			continue
 		}
+
 		subject := "/"
 		if u, ok := m["url"].(string); ok {
 			if parsed, perr := url.Parse(u); perr == nil {
@@ -41,10 +48,11 @@ func (Redirects) Analyze(ctx context.Context, in analyze.Artifacts, emit func(ob
 				}
 			}
 		}
+		identity, _ := m["identity"].(string)
+		if identity == "" {
+			identity = "anonymous"
+		}
 		sha, _ := m["artifact"].(string)
-		status, _ := m["status"].(float64)
-		loc, _ := m["location"].(string)
-		errStr, _ := m["error"].(string)
 
 		value := map[string]any{"status": int(status)}
 		if loc != "" {
@@ -54,11 +62,11 @@ func (Redirects) Analyze(ctx context.Context, in analyze.Artifacts, emit func(ob
 			value["error"] = errStr
 		}
 		if err := emit(obs.Observation{
-			ID:          obs.ComputeID("web.redirect.hop", subject, "anonymous", map[string]any{"hop": i}),
+			ID:          obs.ComputeID("web.redirect.hop", subject, identity, map[string]any{"hop": i}),
 			Rule:        "web.redirect.hop",
 			RuleVersion: 1,
 			Subject:     subject,
-			Identity:    "anonymous",
+			Identity:    identity,
 			Key:         map[string]any{"hop": i},
 			Value:       value,
 			Evidence:    []obs.Evidence{{Artifact: "sha256:" + sha, Locator: fmt.Sprintf("hop[%d]", i)}},

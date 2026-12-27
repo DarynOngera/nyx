@@ -39,7 +39,7 @@ func (Headers) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 		if err != nil {
 			continue
 		}
-		subject := hopSubject(rec, sha)
+		subject, identity := hopInfo(rec, sha)
 		for _, h := range securityHeaders {
 			vals := resp.Headers[h.header]
 			present := len(vals) > 0
@@ -48,11 +48,11 @@ func (Headers) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 				val = vals[0]
 			}
 			if err := emit(obs.Observation{
-				ID:          obs.ComputeID(h.rule, subject, "anonymous", nil),
+				ID:          obs.ComputeID(h.rule, subject, identity, nil),
 				Rule:        h.rule,
 				RuleVersion: 1,
 				Subject:     subject,
-				Identity:    "anonymous",
+				Identity:    identity,
 				Value:       map[string]any{"present": present, "value": val},
 				Evidence:    []obs.Evidence{{Artifact: "sha256:" + sha, Locator: "header:" + h.header}},
 				Trust:       "target-derived",
@@ -64,14 +64,15 @@ func (Headers) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 	return nil
 }
 
-// hopSubject returns the request URI for the hop whose artifact is sha.
-func hopSubject(rec *capture.Record, sha string) string {
+// hopInfo returns the request URI and identity for the hop whose artifact is sha.
+func hopInfo(rec *capture.Record, sha string) (subject, identity string) {
+	subject, identity = "/", "anonymous"
 	if rec == nil || rec.Meta == nil {
-		return "/"
+		return
 	}
 	hops, ok := rec.Meta["hops"].([]any)
 	if !ok {
-		return "/"
+		return
 	}
 	for _, h := range hops {
 		m, ok := h.(map[string]any)
@@ -84,11 +85,14 @@ func hopSubject(rec *capture.Record, sha string) string {
 		if u, ok := m["url"].(string); ok {
 			if parsed, err := url.Parse(u); err == nil {
 				if r := parsed.RequestURI(); r != "" {
-					return r
+					subject = r
 				}
-				return "/"
 			}
 		}
+		if id, ok := m["identity"].(string); ok && id != "" {
+			identity = id
+		}
+		return
 	}
-	return "/"
+	return
 }

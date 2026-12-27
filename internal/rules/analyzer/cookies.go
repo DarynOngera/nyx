@@ -30,7 +30,7 @@ func (Cookies) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 		if err != nil {
 			continue
 		}
-		subject := hopSubject(rec, sha)
+		subject, identity := hopInfo(rec, sha)
 		for i, c := range resp.Cookies {
 			key := map[string]any{"cookie": c.Name, "path": c.Path}
 			value := map[string]any{
@@ -39,11 +39,11 @@ func (Cookies) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 				"same_site": c.SameSite,
 			}
 			if err := emit(obs.Observation{
-				ID:          obs.ComputeID("web.cookie.flags", subject, "anonymous", key),
+				ID:          obs.ComputeID("web.cookie.flags", subject, identity, key),
 				Rule:        "web.cookie.flags",
 				RuleVersion: 1,
 				Subject:     subject,
-				Identity:    "anonymous",
+				Identity:    identity,
 				Key:         key,
 				Value:       value,
 				Evidence:    []obs.Evidence{{Artifact: "sha256:" + sha, Locator: fmt.Sprintf("header:set-cookie[%d]", i)}},

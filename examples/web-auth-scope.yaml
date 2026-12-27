@@ -1,0 +1,13 @@
+assessment_id: "web-auth-001"
+authorization_reference: "ticket-9001"
+allowed_hosts: ["127.0.0.1"]
+allowed_networks: ["127.0.0.0/8"]
+active: false
+execute: false
+data_policy: local-only
+identities:
+  - name: user
+    header: { Authorization: "env:NYX_USER_TOKEN" }
+    check: { url: /api/me, expect_status: 200, expect_body_contains: "user-1" }
+paths: [/api/me, /api/orders]
+exclude: ["*logout*", "*delete*"]

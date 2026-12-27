@@ -16,7 +16,8 @@ type Limits struct {
 	Concurrency     int           `yaml:"concurrency"`
 	Timeout         time.Duration `yaml:"timeout"`
 	MaxObservations int           `yaml:"max_observations"`
-	MaxBytes        int64         `yaml:"max_bytes"`
+	DigestMaxBytes  int           `yaml:"digest_max_bytes"`
+	DigestMaxParts  int           `yaml:"digest_max_parts"`
 }
 
 type Profile struct {
@@ -57,6 +58,12 @@ func (p *Profile) validate() error {
 	}
 	if p.Limits.Timeout <= 0 {
 		p.Limits.Timeout = 10 * time.Second
+	}
+	if p.Limits.DigestMaxBytes <= 0 {
+		p.Limits.DigestMaxBytes = 1200
+	}
+	if p.Limits.DigestMaxParts <= 0 {
+		p.Limits.DigestMaxParts = 1
 	}
 	return nil
 }
