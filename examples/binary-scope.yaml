@@ -1,0 +1,5 @@
+assessment_id: "example-001"
+authorization_reference: "ticket-1234"
+active: false
+execute: false
+data_policy: local-only

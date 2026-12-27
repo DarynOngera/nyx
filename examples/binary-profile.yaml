@@ -1,0 +1,7 @@
+target: elf
+analyze: [identify]
+limits:
+  rate_per_minute: 30
+  concurrency: 2
+  timeout: 10s
+  max_observations: 1000

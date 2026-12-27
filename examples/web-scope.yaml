@@ -1,0 +1,7 @@
+assessment_id: "web-example-001"
+authorization_reference: "ticket-5678"
+allowed_hosts: ["example.com"]
+allowed_networks: []
+active: false
+execute: false
+data_policy: local-only
