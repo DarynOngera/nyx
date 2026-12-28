@@ -3,6 +3,7 @@ package diff
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -52,19 +53,21 @@ func Load(dir string) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var oo []obs.Observation
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
 		var o obs.Observation
 		if err := json.Unmarshal(sc.Bytes(), &o); err != nil {
-			return nil, err
+			cerr := f.Close()
+			return nil, errors.Join(err, cerr)
 		}
 		oo = append(oo, o)
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
+	serr := sc.Err()
+	cerr := f.Close()
+	if serr != nil || cerr != nil {
+		return nil, errors.Join(serr, cerr)
 	}
 	captures, err := loadCaptures(dir)
 	if err != nil {
@@ -78,19 +81,22 @@ func loadCaptures(dir string) (map[string]*capture.Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	records := map[string]*capture.Record{}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
 		var r capture.Record
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			return nil, err
+			cerr := f.Close()
+			return nil, errors.Join(err, cerr)
 		}
-		records[r.Stage] = &r
+		rec := r
+		records[r.Stage] = &rec
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
+	serr := sc.Err()
+	cerr := f.Close()
+	if serr != nil || cerr != nil {
+		return nil, errors.Join(serr, cerr)
 	}
 	return records, nil
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/url"
@@ -245,22 +246,34 @@ func cmdDiff(args []string) int {
 	return 0
 }
 
+func escapeControl(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			fmt.Fprintf(&b, "\\x%02x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func printDiff(res *diff.Result) {
 	fmt.Printf("added:   %d\n", len(res.Added))
 	for _, o := range res.Added {
-		fmt.Printf("  + %s %s [%s] %s\n", o.ID, o.Rule, o.Identity, o.Subject)
+		fmt.Printf("  + %s %s [%s] %s\n", escapeControl(o.ID), escapeControl(o.Rule), escapeControl(o.Identity), escapeControl(o.Subject))
 	}
 	fmt.Printf("removed: %d\n", len(res.Removed))
 	for _, o := range res.Removed {
-		fmt.Printf("  - %s %s [%s] %s\n", o.ID, o.Rule, o.Identity, o.Subject)
+		fmt.Printf("  - %s %s [%s] %s\n", escapeControl(o.ID), escapeControl(o.Rule), escapeControl(o.Identity), escapeControl(o.Subject))
 	}
 	fmt.Printf("changed: %d\n", len(res.Changed))
 	for _, c := range res.Changed {
-		fmt.Printf("  ~ %s %s [%s] %s\n", c.ID, c.New.Rule, c.New.Identity, c.New.Subject)
+		fmt.Printf("  ~ %s %s [%s] %s\n", escapeControl(c.ID), escapeControl(c.New.Rule), escapeControl(c.New.Identity), escapeControl(c.New.Subject))
 	}
 	fmt.Printf("unknown: %d\n", len(res.Unknown))
 	for _, id := range res.Unknown {
-		fmt.Printf("  ? %s\n", id)
+		fmt.Printf("  ? %s\n", escapeControl(id))
 	}
 }
 
@@ -343,10 +356,11 @@ func loadManifest(dir string) (*manifest.Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var m manifest.Manifest
-	if err := json.NewDecoder(f).Decode(&m); err != nil {
-		return nil, err
+	derr := json.NewDecoder(f).Decode(&m)
+	cerr := f.Close()
+	if derr != nil || cerr != nil {
+		return nil, errors.Join(derr, cerr)
 	}
 	if err := manifest.ValidateSchema(m.Schema); err != nil {
 		return nil, err
@@ -359,18 +373,23 @@ func loadObservations(dir string) ([]obs.Observation, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var out []obs.Observation
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
 		var o obs.Observation
 		if err := json.Unmarshal(sc.Bytes(), &o); err != nil {
-			return nil, err
+			cerr := f.Close()
+			return nil, errors.Join(err, cerr)
 		}
 		out = append(out, o)
 	}
-	return out, sc.Err()
+	serr := sc.Err()
+	cerr := f.Close()
+	if serr != nil || cerr != nil {
+		return nil, errors.Join(serr, cerr)
+	}
+	return out, nil
 }
 
 func buildTarget(kind target.Kind, raw, name string) (target.Target, error) {

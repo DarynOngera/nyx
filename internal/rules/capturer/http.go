@@ -472,9 +472,12 @@ func (h HTTP) doRequest(
 		hop.Failed = true
 		return hop, nil, herr
 	}
-	stopClose := context.AfterFunc(reqCtx, func() { _ = conn.Close() })
-	defer stopClose()
+	cancelCloseErr := make(chan error, 1)
+	stopClose := context.AfterFunc(reqCtx, func() { cancelCloseErr <- conn.Close() })
 	defer func() {
+		if !stopClose() {
+			<-cancelCloseErr
+		}
 		if cerr := tconn.Close(); cerr != nil && err == nil && reqCtx.Err() == nil {
 			hop.Error = "close: " + cerr.Error()
 			hop.Failed = true

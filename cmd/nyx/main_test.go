@@ -310,3 +310,14 @@ limits:
 		t.Fatalf("relative run digest missing: %v", err)
 	}
 }
+
+func TestEscapeControlForTerminalOutput(t *testing.T) {
+	in := "/a\x1b[31m\nb\x7fc"
+	got := escapeControl(in)
+	if strings.ContainsAny(got, "\x1b\n\x7f") {
+		t.Fatalf("escapeControl left a control character: %q", got)
+	}
+	if !strings.Contains(got, `\x1b`) || !strings.Contains(got, `\x0a`) || !strings.Contains(got, `\x7f`) {
+		t.Fatalf("escapeControl output not descriptive: %q", got)
+	}
+}

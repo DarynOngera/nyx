@@ -2,6 +2,7 @@ package digest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -290,12 +291,12 @@ func writeSynced(dir, name string, data []byte) error {
 		return closeAndRemove(f, tmp, err)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
 	}
 	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
-		_ = os.Remove(tmp)
-		return err
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
 	}
 	return nil
 }
@@ -303,13 +304,7 @@ func writeSynced(dir, name string, data []byte) error {
 func closeAndRemove(f *os.File, name string, orig error) error {
 	cerr := f.Close()
 	rerr := os.Remove(name)
-	if cerr != nil {
-		return fmt.Errorf("%w (close: %v)", orig, cerr)
-	}
-	if rerr != nil {
-		return fmt.Errorf("%w (remove: %v)", orig, rerr)
-	}
-	return orig
+	return errors.Join(orig, cerr, rerr)
 }
 
 func syncDir(dir string) error {
