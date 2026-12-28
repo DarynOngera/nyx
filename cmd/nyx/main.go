@@ -123,7 +123,7 @@ func cmdRun(args []string) int {
 	fmt.Printf("run %s: %s\n", *outDir, m.Status)
 
 	if *handoffName != "" {
-		if herr := runHandoff(*handoffName, *outDir, s.DataPolicy == scope.LocalOnly); herr != nil {
+		if herr := runHandoff(*handoffName, *outDir); herr != nil {
 			fmt.Fprintln(os.Stderr, "handoff:", herr)
 		}
 	}
@@ -242,16 +242,14 @@ func cmdHandoff(args []string) int {
 		return 1
 	}
 	name, runDir := args[0], args[1]
-	// Standalone handoff cannot read the scope; default conservative.
-	localOnly := os.Getenv("NYX_ALLOW_CLOUD") != "1"
-	if err := runHandoff(name, runDir, localOnly); err != nil {
+	if err := runHandoff(name, runDir); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0
 }
 
-func runHandoff(name, runDir string, localOnly bool) error {
+func runHandoff(name, runDir string) error {
 	cfg, err := handoff.LoadConfig()
 	if err != nil {
 		return err
@@ -259,6 +257,14 @@ func runHandoff(name, runDir string, localOnly bool) error {
 	entry, ok := cfg.Handoffs[name]
 	if !ok {
 		return fmt.Errorf("unknown handoff %q", name)
+	}
+	m, err := loadManifest(runDir)
+	if err != nil {
+		return err
+	}
+	localOnly, err := manifestLocalOnly(m)
+	if err != nil {
+		return err
 	}
 	parts, err := findDigestParts(runDir)
 	if err != nil {
@@ -268,6 +274,17 @@ func runHandoff(name, runDir string, localOnly bool) error {
 		return fmt.Errorf("no digest parts in %s", runDir)
 	}
 	return entry.Run(parts, localOnly)
+}
+
+func manifestLocalOnly(m *manifest.Manifest) (bool, error) {
+	switch scope.DataPolicy(m.DataPolicy) {
+	case scope.LocalOnly:
+		return true, nil
+	case scope.CloudAllowed:
+		return false, nil
+	default:
+		return false, fmt.Errorf("manifest data_policy %q is missing or unknown; refusing handoff", m.DataPolicy)
+	}
 }
 
 func findDigestParts(runDir string) ([]string, error) {

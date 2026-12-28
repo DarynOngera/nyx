@@ -12,7 +12,7 @@ import (
 	"nyx/internal/rules"
 )
 
-const Schema = "1.0"
+const Schema = "2.0"
 
 type Options struct {
 	MaxBytes int

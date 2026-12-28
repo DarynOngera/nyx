@@ -39,6 +39,13 @@ func LoadConfig() (*Config, error) {
 	if err := yaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("handoff: %w", err)
 	}
+	for name, e := range c.Handoffs {
+		switch e.Model {
+		case "", "local", "cloud":
+		default:
+			return nil, fmt.Errorf("handoff %q: unknown models %q", name, e.Model)
+		}
+	}
 	return &c, nil
 }
 
@@ -56,17 +63,21 @@ func (e Entry) Run(digestParts []string, localOnly bool) error {
 		return fmt.Errorf("handoff argv is empty")
 	}
 	for _, part := range digestParts {
+		abs, err := filepath.Abs(part)
+		if err != nil {
+			return fmt.Errorf("handoff digest path: %w", err)
+		}
 		argv := make([]string, len(e.Argv))
 		for i, a := range e.Argv {
 			if a == "{digest}" {
-				argv[i] = part
+				argv[i] = abs
 			} else {
 				argv[i] = a
 			}
 		}
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = e.Dir
-		cmd.Env = os.Environ()
+		cmd.Env = handoffEnv()
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -74,4 +85,15 @@ func (e Entry) Run(digestParts []string, localOnly bool) error {
 		}
 	}
 	return nil
+}
+
+func handoffEnv() []string {
+	names := []string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"}
+	var env []string
+	for _, name := range names {
+		if v, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
 }

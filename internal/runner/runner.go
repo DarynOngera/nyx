@@ -198,6 +198,7 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		},
 		ScopeHash:  r.cfg.Scope.Hash(),
 		ConfigHash: r.configHash(),
+		DataPolicy: string(r.cfg.Scope.DataPolicy),
 		CreatedAt:  time.Now().UTC(),
 	}
 	for _, res := range captureResults {

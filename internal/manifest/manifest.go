@@ -52,12 +52,13 @@ type Manifest struct {
 	Target     TargetRef     `json:"target"`
 	ScopeHash  string        `json:"scope_hash"`
 	ConfigHash string        `json:"config_hash"`
+	DataPolicy string        `json:"data_policy"`
 	Status     Status        `json:"status"`
 	Stages     []StageResult `json:"stages"`
 	CreatedAt  time.Time     `json:"created_at"`
 }
 
-const SchemaVersion = "1.0"
+const SchemaVersion = "2.0"
 
 func WriteAtomic(dir string, m *Manifest) error {
 	b, err := json.MarshalIndent(m, "", "  ")
