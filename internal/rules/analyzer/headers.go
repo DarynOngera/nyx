@@ -2,10 +2,8 @@ package analyzer
 
 import (
 	"context"
-	"net/url"
 
 	"nyx/internal/analyze"
-	"nyx/internal/capture"
 	"nyx/internal/httpparse"
 	"nyx/internal/obs"
 )
@@ -30,8 +28,11 @@ func (Headers) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 	if rec == nil {
 		return nil
 	}
-	for _, sha := range rec.Artifacts {
-		data, err := in.Read(sha)
+	for _, req := range requestRecords(rec) {
+		if req.Artifact == "" {
+			continue
+		}
+		data, err := in.Read(req.Artifact)
 		if err != nil {
 			continue
 		}
@@ -39,7 +40,6 @@ func (Headers) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 		if err != nil {
 			continue
 		}
-		subject, identity := hopInfo(rec, sha)
 		for _, h := range securityHeaders {
 			vals := resp.Headers[h.header]
 			present := len(vals) > 0
@@ -48,13 +48,13 @@ func (Headers) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 				val = vals[0]
 			}
 			if err := emit(obs.Observation{
-				ID:          obs.ComputeID(h.rule, subject, identity, nil),
+				ID:          obs.ComputeID(h.rule, req.Subject, req.Identity, nil),
 				Rule:        h.rule,
 				RuleVersion: 1,
-				Subject:     subject,
-				Identity:    identity,
+				Subject:     req.Subject,
+				Identity:    req.Identity,
 				Value:       map[string]any{"present": present, "value": val},
-				Evidence:    []obs.Evidence{{Artifact: "sha256:" + sha, Locator: "header:" + h.header}},
+				Evidence:    []obs.Evidence{{Artifact: "sha256:" + req.Artifact, Locator: "header:" + h.header}},
 				Trust:       "target-derived",
 			}); err != nil {
 				return err
@@ -62,37 +62,4 @@ func (Headers) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.
 		}
 	}
 	return nil
-}
-
-// hopInfo returns the request URI and identity for the hop whose artifact is sha.
-func hopInfo(rec *capture.Record, sha string) (subject, identity string) {
-	subject, identity = "/", "anonymous"
-	if rec == nil || rec.Meta == nil {
-		return
-	}
-	hops, ok := rec.Meta["hops"].([]any)
-	if !ok {
-		return
-	}
-	for _, h := range hops {
-		m, ok := h.(map[string]any)
-		if !ok {
-			continue
-		}
-		if m["artifact"] != sha {
-			continue
-		}
-		if u, ok := m["url"].(string); ok {
-			if parsed, err := url.Parse(u); err == nil {
-				if r := parsed.RequestURI(); r != "" {
-					subject = r
-				}
-			}
-		}
-		if id, ok := m["identity"].(string); ok && id != "" {
-			identity = id
-		}
-		return
-	}
-	return
 }
