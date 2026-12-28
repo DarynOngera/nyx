@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -245,8 +246,7 @@ func (h HTTP) doRequest(
 	//  - authenticated on loopback (lab exception): skip verify
 	//  - authenticated elsewhere: verify (refuse if it fails)
 	host := u.Hostname()
-	isLoopback := host == "localhost" ||
-		strings.HasPrefix(host, "127.") || host == "::1"
+	isLoopback := isLiteralLoopbackHost(host)
 	skipVerify := true
 	if identity != "anonymous" && !isLoopback {
 		skipVerify = false
@@ -357,6 +357,14 @@ func (h HTTP) maxBody() int64 {
 
 func isTemplatedPath(p string) bool {
 	return strings.Contains(p, "{") || strings.Contains(p, "}")
+}
+
+func isLiteralLoopbackHost(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
 }
 
 func excludedPath(p string, globs []string) bool {
