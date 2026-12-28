@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -52,6 +53,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		}
 	}
 	if err := os.MkdirAll(r.cfg.RunDir, 0o700); err != nil {
+		return nil, 1, err
+	}
+	if err := os.Chmod(r.cfg.RunDir, 0o700); err != nil {
 		return nil, 1, err
 	}
 	store := artifact.New(r.cfg.RunDir)
@@ -405,36 +409,70 @@ func writeCaptures(dir string, records map[string]*capture.Record) error {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-
-	f, err := os.Create(filepath.Join(dir, "captures.jsonl"))
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetEscapeHTML(false)
-	for _, n := range names {
-		if err := enc.Encode(records[n]); err != nil {
-			return err
+	return writeAtomicFile(dir, "captures.jsonl", func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		for _, n := range names {
+			if err := enc.Encode(records[n]); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func writeObservations(dir string, oo []obs.Observation) error {
-	f, err := os.Create(filepath.Join(dir, "observations.jsonl"))
+	return writeAtomicFile(dir, "observations.jsonl", func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		for _, o := range oo {
+			if err := enc.Encode(o); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func writeAtomicFile(dir, name string, write func(io.Writer) error) error {
+	f, err := os.CreateTemp(dir, "."+name+".*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetEscapeHTML(false)
-	for _, o := range oo {
-		if err := enc.Encode(o); err != nil {
-			return err
-		}
+	tmp := f.Name()
+	cleanup := func(cause error) error {
+		cerr := f.Close()
+		rerr := os.Remove(tmp)
+		return errors.Join(cause, cerr, rerr)
 	}
-	return nil
+	if err := f.Chmod(0o600); err != nil {
+		return cleanup(err)
+	}
+	if err := write(f); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	serr := d.Sync()
+	cerr := d.Close()
+	return errors.Join(serr, cerr)
 }
 
 func resolveIdentities(s *scope.Scope) ([]capture.ResolvedIdentity, error) {

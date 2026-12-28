@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -91,11 +92,40 @@ func WriteAtomic(dir string, m *Manifest) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, "manifest.json.tmp")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".manifest.json.*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, "manifest.json"))
+	tmp := f.Name()
+	cleanup := func(cause error) error {
+		cerr := f.Close()
+		rerr := os.Remove(tmp)
+		return errors.Join(cause, cerr, rerr)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return cleanup(err)
+	}
+	if _, err := f.Write(b); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, "manifest.json")); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	serr := d.Sync()
+	cerr := d.Close()
+	return errors.Join(serr, cerr)
 }
 
 func (m *Manifest) OverallStatus() Status {

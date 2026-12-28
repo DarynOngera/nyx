@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -16,19 +17,7 @@ func New(dir string) *Store  { return &Store{dir: dir} }
 func (s *Store) Dir() string { return filepath.Join(s.dir, "artifacts") }
 
 func (s *Store) Write(data []byte) (string, error) {
-	sum := sha256.Sum256(data)
-	hexSum := hex.EncodeToString(sum[:])
-	if err := os.MkdirAll(s.Dir(), 0o700); err != nil {
-		return "", err
-	}
-	path := filepath.Join(s.Dir(), hexSum)
-	if _, err := os.Stat(path); err == nil {
-		return hexSum, nil
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return "", err
-	}
-	return hexSum, nil
+	return s.WriteStream(bytes.NewReader(data), int64(len(data)))
 }
 
 func (s *Store) Read(hexSum string) ([]byte, error) {
@@ -61,6 +50,9 @@ func (s *Store) WriteStream(r io.Reader, maxBytes int64) (string, error) {
 	if err := os.MkdirAll(s.Dir(), 0o700); err != nil {
 		return "", err
 	}
+	if err := os.Chmod(s.Dir(), 0o700); err != nil {
+		return "", err
+	}
 	f, err := os.CreateTemp(s.Dir(), ".tmp-*")
 	if err != nil {
 		return "", err
@@ -86,13 +78,23 @@ func (s *Store) WriteStream(r io.Reader, maxBytes int64) (string, error) {
 		return "", cleanup(err)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return "", err
+		rerr := os.Remove(tmp)
+		return "", errors.Join(err, rerr)
 	}
 	hexSum := hex.EncodeToString(h.Sum(nil))
 	if err := os.Rename(tmp, filepath.Join(s.Dir(), hexSum)); err != nil {
-		_ = os.Remove(tmp)
-		return "", err
+		rerr := os.Remove(tmp)
+		return "", errors.Join(err, rerr)
 	}
-	return hexSum, nil
+	return hexSum, syncDir(s.Dir())
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	serr := d.Sync()
+	cerr := d.Close()
+	return errors.Join(serr, cerr)
 }
