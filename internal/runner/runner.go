@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -175,6 +176,14 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, 1, err
 		}
+		if status != manifest.Failed {
+			merged, merr := mergeObservations(workerObs)
+			if merr != nil {
+				status, reason, workerObs = manifest.Failed, merr.Error(), nil
+			} else {
+				workerObs = merged
+			}
+		}
 		if status == manifest.Complete && depPartial {
 			status, reason = manifest.Partial, depReason
 		}
@@ -206,7 +215,10 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	}
 
 	obs.Sort(allObs)
-	allObs = dedupeObservations(allObs)
+	allObs, err = dedupeObservations(allObs)
+	if err != nil {
+		return nil, 1, err
+	}
 	if maxObs := r.cfg.Profile.Limits.MaxObservations; maxObs > 0 && len(allObs) > maxObs {
 		allObs = allObs[:maxObs]
 		for k, v := range analyzeResults {
@@ -555,14 +567,60 @@ func maskValue(v any, secrets []string) any {
 	}
 }
 
-func dedupeObservations(oo []obs.Observation) []obs.Observation {
+func observationValueEqual(a, b any) (bool, error) {
+	ab, err := json.Marshal(a)
+	if err != nil {
+		return false, err
+	}
+	bb, err := json.Marshal(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(ab, bb), nil
+}
+
+// mergeObservations combines observations with the same ID only when their
+// values are identical. Differing values are a conflict, not a duplicate.
+func mergeObservations(oo []obs.Observation) ([]obs.Observation, error) {
+	seen := make(map[string]int, len(oo))
+	out := make([]obs.Observation, 0, len(oo))
+	for _, o := range oo {
+		idx, ok := seen[o.ID]
+		if !ok {
+			seen[o.ID] = len(out)
+			out = append(out, o)
+			continue
+		}
+		eq, err := observationValueEqual(out[idx].Value, o.Value)
+		if err != nil {
+			return nil, fmt.Errorf("observation %s: %w", o.ID, err)
+		}
+		if !eq {
+			return nil, fmt.Errorf("conflicting observations for ID %s", o.ID)
+		}
+		out[idx].Evidence = append(out[idx].Evidence, o.Evidence...)
+	}
+	for i := range out {
+		out[i].Evidence = sortAndDedupeEvidence(out[i].Evidence)
+	}
+	return out, nil
+}
+
+func dedupeObservations(oo []obs.Observation) ([]obs.Observation, error) {
 	if len(oo) < 2 {
-		return oo
+		return oo, nil
 	}
 	out := make([]obs.Observation, 0, len(oo))
 	for _, o := range oo {
 		if len(out) > 0 && out[len(out)-1].ID == o.ID {
 			last := &out[len(out)-1]
+			eq, err := observationValueEqual(last.Value, o.Value)
+			if err != nil {
+				return nil, fmt.Errorf("observation %s: %w", o.ID, err)
+			}
+			if !eq {
+				return nil, fmt.Errorf("conflicting observations for ID %s", o.ID)
+			}
 			last.Evidence = append(last.Evidence, o.Evidence...)
 			continue
 		}
@@ -571,7 +629,7 @@ func dedupeObservations(oo []obs.Observation) []obs.Observation {
 	for i := range out {
 		out[i].Evidence = sortAndDedupeEvidence(out[i].Evidence)
 	}
-	return out
+	return out, nil
 }
 
 func sortAndDedupeEvidence(ev []obs.Evidence) []obs.Evidence {
