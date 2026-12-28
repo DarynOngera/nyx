@@ -75,8 +75,10 @@ func ParseResponse(raw []byte) (*Response, error) {
 
 func sameSiteName(s http.SameSite) string {
 	switch s {
-	case http.SameSiteDefaultMode:
+	case 0:
 		return "unset"
+	case http.SameSiteDefaultMode:
+		return "unknown"
 	case http.SameSiteLaxMode:
 		return "lax"
 	case http.SameSiteStrictMode:
