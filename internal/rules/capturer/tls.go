@@ -31,6 +31,9 @@ func (t TLS) Capture(ctx context.Context, in capture.Input) (*capture.Record, er
 	}
 	timeout := t.Timeout
 	if timeout == 0 {
+		timeout = in.Timeout
+	}
+	if timeout == 0 {
 		timeout = 10 * time.Second
 	}
 

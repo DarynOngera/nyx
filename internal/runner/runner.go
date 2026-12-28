@@ -83,6 +83,8 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 			Records:       records,
 			Identities:    identities,
 			RatePerMinute: r.cfg.Profile.Limits.RatePerMinute,
+			Concurrency:   r.cfg.Profile.Limits.Concurrency,
+			Timeout:       r.cfg.Profile.Limits.Timeout,
 		})
 		if cerr != nil {
 			captureResults[c.Name()] = manifest.StageResult{

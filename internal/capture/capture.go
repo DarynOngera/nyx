@@ -2,6 +2,7 @@ package capture
 
 import (
 	"context"
+	"time"
 
 	"nyx/internal/artifact"
 	"nyx/internal/netbound"
@@ -25,6 +26,8 @@ type Input struct {
 	Records       map[string]*Record
 	Identities    []ResolvedIdentity
 	RatePerMinute int
+	Concurrency   int
+	Timeout       time.Duration
 }
 
 type Record struct {

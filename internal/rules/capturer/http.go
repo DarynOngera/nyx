@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"nyx/internal/capture"
@@ -45,30 +46,87 @@ func (h HTTP) Capture(ctx context.Context, in capture.Input) (*capture.Record, e
 	if in.Target.Origin == "" {
 		return nil, fmt.Errorf("http: no origin")
 	}
+	limiter := newRateLimiter(in.RatePerMinute)
+	defer limiter.Stop()
 	if len(in.Identities) > 0 {
-		return h.captureAuthenticated(ctx, in)
+		return h.captureAuthenticated(ctx, in, limiter)
 	}
-	return h.captureCrawl(ctx, in)
+	return h.captureCrawl(ctx, in, limiter)
 }
 
-func (h HTTP) captureCrawl(ctx context.Context, in capture.Input) (*capture.Record, error) {
+type requestJob struct {
+	path     string
+	identity string
+	header   map[string]string
+}
+
+type hopResult struct {
+	hops      []httpHop
+	artifacts []string
+	body      []byte
+	err       error
+}
+
+type rateLimiter struct {
+	ticker *time.Ticker
+	ticks  <-chan time.Time
+}
+
+func newRateLimiter(perMinute int) *rateLimiter {
+	if perMinute <= 0 {
+		return &rateLimiter{}
+	}
+	interval := time.Minute / time.Duration(perMinute)
+	if interval <= 0 {
+		interval = time.Nanosecond
+	}
+	t := time.NewTicker(interval)
+	return &rateLimiter{ticker: t, ticks: t.C}
+}
+
+func (r *rateLimiter) Wait(ctx context.Context) error {
+	if r == nil || r.ticks == nil {
+		return nil
+	}
+	select {
+	case <-r.ticks:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *rateLimiter) Stop() {
+	if r != nil && r.ticker != nil {
+		r.ticker.Stop()
+	}
+}
+
+func (h HTTP) captureCrawl(ctx context.Context, in capture.Input, limiter *rateLimiter) (*capture.Record, error) {
 	u, err := url.Parse(in.Target.Origin)
+	if err != nil {
+		return nil, err
+	}
+	paths := requestPaths(in.Scope)
+	jobs := make([]requestJob, len(paths))
+	for i, p := range paths {
+		jobs[i] = requestJob{path: p, identity: "anonymous"}
+	}
+	results, err := h.runBatch(ctx, u, jobs, in, limiter, h.maxRedirects(), h.maxBody())
 	if err != nil {
 		return nil, err
 	}
 	var hops []httpHop
 	var artifacts []string
-	for _, p := range requestPaths(in.Scope) {
-		chainHops, chainArtifacts, _ := h.follow(ctx, u, p, "anonymous", nil, in,
-			h.maxRedirects(), h.maxBody())
-		hops = append(hops, chainHops...)
-		artifacts = append(artifacts, chainArtifacts...)
+	for _, res := range results {
+		hops = append(hops, res.hops...)
+		artifacts = append(artifacts, res.artifacts...)
 	}
 	status, notes := requestStatus(hops)
 	return h.finishRecord(artifacts, hops, status, notes)
 }
 
-func (h HTTP) captureAuthenticated(ctx context.Context, in capture.Input) (*capture.Record, error) {
+func (h HTTP) captureAuthenticated(ctx context.Context, in capture.Input, limiter *rateLimiter) (*capture.Record, error) {
 	u, err := url.Parse(in.Target.Origin)
 	if err != nil {
 		return nil, err
@@ -76,100 +134,116 @@ func (h HTTP) captureAuthenticated(ctx context.Context, in capture.Input) (*capt
 	maxRedir := h.maxRedirects()
 	maxBody := h.maxBody()
 
-	var throttle <-chan time.Time
-	if in.RatePerMinute > 0 {
-		t := time.NewTicker(time.Minute / time.Duration(in.RatePerMinute))
-		defer t.Stop()
-		throttle = t.C
-	}
-	wait := func() error {
-		if throttle == nil {
-			return nil
-		}
-		select {
-		case <-throttle:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
 	var hops []httpHop
 	var artifacts []string
-	addChain := func(chainHops []httpHop, chainArtifacts []string) {
-		hops = append(hops, chainHops...)
-		artifacts = append(artifacts, chainArtifacts...)
+	addChain := func(res hopResult) {
+		hops = append(hops, res.hops...)
+		artifacts = append(artifacts, res.artifacts...)
 	}
 
 	// Session pre-check.
 	preOK := map[string]bool{}
-	for _, id := range in.Identities {
+	preIdx := make([]int, len(in.Identities))
+	var preJobs []requestJob
+	for i, id := range in.Identities {
+		preIdx[i] = -1
 		if excludedPath(id.Check.URL, in.Scope.Exclude) {
 			preOK[id.Name] = false
 			continue
 		}
-		if werr := wait(); werr != nil {
-			return nil, werr
+		preIdx[i] = len(preJobs)
+		preJobs = append(preJobs, requestJob{
+			path: id.Check.URL, identity: id.Name, header: id.Header,
+		})
+	}
+	preResults, err := h.runBatch(ctx, u, preJobs, in, limiter, maxRedir, maxBody)
+	if err != nil {
+		return nil, err
+	}
+	for i := range in.Identities {
+		idx := preIdx[i]
+		if idx < 0 {
+			continue
 		}
-		chainHops, chainArtifacts, body := h.follow(ctx, u, id.Check.URL, id.Name, id.Header, in,
-			maxRedir, maxBody)
-		addChain(chainHops, chainArtifacts)
-		if !chainOK(chainHops) {
+		id := in.Identities[i]
+		res := preResults[idx]
+		addChain(res)
+		if res.err != nil {
+			return nil, res.err
+		}
+		if !chainOK(res.hops) {
 			preOK[id.Name] = false
 			continue
 		}
-		hp := chainHops[len(chainHops)-1]
+		hp := res.hops[len(res.hops)-1]
 		okStatus := hp.Status == id.Check.ExpectStatus
 		if okStatus && id.Check.ExpectBodyContains != "" {
-			okStatus = bytes.Contains(body, []byte(id.Check.ExpectBodyContains))
+			okStatus = bytes.Contains(res.body, []byte(id.Check.ExpectBodyContains))
 		}
 		preOK[id.Name] = okStatus
 	}
 
 	// Paired requests (anonymous + each identity that passed pre-check).
+	var pairJobs []requestJob
 	for _, p := range requestPaths(in.Scope) {
-		if werr := wait(); werr != nil {
-			return nil, werr
-		}
-		chainHops, chainArtifacts, _ := h.follow(ctx, u, p, "anonymous", nil, in, maxRedir, maxBody)
-		addChain(chainHops, chainArtifacts)
-
+		pairJobs = append(pairJobs, requestJob{path: p, identity: "anonymous"})
 		for _, id := range in.Identities {
 			if !preOK[id.Name] {
 				continue
 			}
-			if werr := wait(); werr != nil {
-				return nil, werr
-			}
-			chainHops, chainArtifacts, _ := h.follow(ctx, u, p, id.Name, id.Header, in, maxRedir, maxBody)
-			addChain(chainHops, chainArtifacts)
+			pairJobs = append(pairJobs, requestJob{
+				path: p, identity: id.Name, header: id.Header,
+			})
+		}
+	}
+	pairResults, err := h.runBatch(ctx, u, pairJobs, in, limiter, maxRedir, maxBody)
+	if err != nil {
+		return nil, err
+	}
+	for _, res := range pairResults {
+		addChain(res)
+		if res.err != nil {
+			return nil, res.err
 		}
 	}
 
 	// Session post-check.
-	postFailed := ""
+	var postJobs []requestJob
+	var postIDs []capture.ResolvedIdentity
 	for _, id := range in.Identities {
 		if !preOK[id.Name] {
 			continue
 		}
-		if werr := wait(); werr != nil {
-			return nil, werr
+		postJobs = append(postJobs, requestJob{
+			path: id.Check.URL, identity: id.Name, header: id.Header,
+		})
+		postIDs = append(postIDs, id)
+	}
+	postResults, err := h.runBatch(ctx, u, postJobs, in, limiter, maxRedir, maxBody)
+	if err != nil {
+		return nil, err
+	}
+	postFailed := ""
+	for i, res := range postResults {
+		addChain(res)
+		if res.err != nil {
+			return nil, res.err
 		}
-		chainHops, chainArtifacts, body := h.follow(ctx, u, id.Check.URL, id.Name, id.Header, in,
-			maxRedir, maxBody)
-		addChain(chainHops, chainArtifacts)
-		if !chainOK(chainHops) {
+		if postFailed != "" {
+			continue
+		}
+		id := postIDs[i]
+		if !chainOK(res.hops) {
 			postFailed = id.Name
-			break
+			continue
 		}
-		hp := chainHops[len(chainHops)-1]
+		hp := res.hops[len(res.hops)-1]
 		okStatus := hp.Status == id.Check.ExpectStatus
 		if okStatus && id.Check.ExpectBodyContains != "" {
-			okStatus = bytes.Contains(body, []byte(id.Check.ExpectBodyContains))
+			okStatus = bytes.Contains(res.body, []byte(id.Check.ExpectBodyContains))
 		}
 		if !okStatus {
 			postFailed = id.Name
-			break
 		}
 	}
 
@@ -211,57 +285,6 @@ func (h HTTP) captureAuthenticated(ctx context.Context, in capture.Input) (*capt
 	return h.finishRecord(artifacts, hops, status, notes)
 }
 
-func (h HTTP) follow(
-	ctx context.Context,
-	origin *url.URL,
-	startPath, identity string,
-	header map[string]string,
-	in capture.Input,
-	maxRedir int,
-	maxBody int64,
-) ([]httpHop, []string, []byte) {
-	var hops []httpHop
-	var artifacts []string
-	var lastBody []byte
-	reqPath := startPath
-	for i := 0; i <= maxRedir; i++ {
-		if excludedPath(reqPath, in.Scope.Exclude) {
-			break
-		}
-		hop, body, derr := h.doRequest(ctx, origin, reqPath, identity, header,
-			in.Policy, h.timeout(), maxBody, in.Store)
-		nextPath := ""
-		if derr == nil && hop.Status >= 300 && hop.Status < 400 && hop.Location != "" {
-			cur, perr := url.Parse(origin.String() + reqPath)
-			if perr != nil {
-				hop.Error = "redirect invalid"
-			} else if nxt, perr := cur.Parse(hop.Location); perr != nil {
-				hop.Error = "redirect invalid"
-			} else if nxt.Scheme != origin.Scheme || nxt.Host != origin.Host {
-				hop.Error = "redirect out of scope"
-			} else if excludedPath(nxt.RequestURI(), in.Scope.Exclude) {
-				hop.Error = "redirect excluded"
-			} else {
-				nextPath = nxt.RequestURI()
-			}
-		}
-		hops = append(hops, hop)
-		if hop.Artifact != "" {
-			artifacts = append(artifacts, hop.Artifact)
-		}
-		if derr != nil {
-			lastBody = nil
-			break
-		}
-		lastBody = body
-		if nextPath == "" {
-			break
-		}
-		reqPath = nextPath
-	}
-	return hops, artifacts, lastBody
-}
-
 func chainOK(hops []httpHop) bool {
 	if len(hops) == 0 {
 		return false
@@ -287,6 +310,111 @@ func requestPaths(sc *scope.Scope) []string {
 	return out
 }
 
+func (h HTTP) runBatch(
+	ctx context.Context,
+	origin *url.URL,
+	jobs []requestJob,
+	in capture.Input,
+	limiter *rateLimiter,
+	maxRedir int,
+	maxBody int64,
+) ([]hopResult, error) {
+	results := make([]hopResult, len(jobs))
+	if len(jobs) == 0 {
+		return results, nil
+	}
+	concurrency := in.Concurrency
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if concurrency > len(jobs) {
+		concurrency = len(jobs)
+	}
+	indexes := make(chan int, len(jobs))
+	for i := range jobs {
+		indexes <- i
+	}
+	close(indexes)
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range indexes {
+				job := jobs[i]
+				hops, artifacts, body, err := h.follow(ctx, origin, job.path, job.identity, job.header,
+					in, limiter, maxRedir, maxBody)
+				results[i] = hopResult{hops: hops, artifacts: artifacts, body: body, err: err}
+			}
+		}()
+	}
+	wg.Wait()
+	for _, res := range results {
+		if res.err != nil {
+			return nil, res.err
+		}
+	}
+	return results, nil
+}
+
+func (h HTTP) follow(
+	ctx context.Context,
+	origin *url.URL,
+	startPath, identity string,
+	header map[string]string,
+	in capture.Input,
+	limiter *rateLimiter,
+	maxRedir int,
+	maxBody int64,
+) ([]httpHop, []string, []byte, error) {
+	var hops []httpHop
+	var artifacts []string
+	var lastBody []byte
+	reqPath := startPath
+	for i := 0; i <= maxRedir; i++ {
+		if excludedPath(reqPath, in.Scope.Exclude) {
+			break
+		}
+		if err := limiter.Wait(ctx); err != nil {
+			return hops, artifacts, nil, err
+		}
+		hop, body, derr := h.doRequest(ctx, origin, reqPath, identity, header,
+			in.Policy, h.timeout(in), maxBody, in.Store)
+		nextPath := ""
+		if derr == nil && hop.Status >= 300 && hop.Status < 400 && hop.Location != "" {
+			cur, perr := url.Parse(origin.String() + reqPath)
+			if perr != nil {
+				hop.Error = "redirect invalid"
+			} else if nxt, perr := cur.Parse(hop.Location); perr != nil {
+				hop.Error = "redirect invalid"
+			} else if nxt.Scheme != origin.Scheme || nxt.Host != origin.Host {
+				hop.Error = "redirect out of scope"
+			} else if excludedPath(nxt.RequestURI(), in.Scope.Exclude) {
+				hop.Error = "redirect excluded"
+			} else {
+				nextPath = nxt.RequestURI()
+			}
+		}
+		hops = append(hops, hop)
+		if hop.Artifact != "" {
+			artifacts = append(artifacts, hop.Artifact)
+		}
+		if derr != nil {
+			lastBody = nil
+			if ctx.Err() != nil {
+				return hops, artifacts, nil, ctx.Err()
+			}
+			break
+		}
+		lastBody = body
+		if nextPath == "" {
+			break
+		}
+		reqPath = nextPath
+	}
+	return hops, artifacts, lastBody, nil
+}
+
 func (h HTTP) doRequest(
 	ctx context.Context,
 	u *url.URL,
@@ -296,8 +424,8 @@ func (h HTTP) doRequest(
 	timeout time.Duration,
 	maxBody int64,
 	store interface{ Write([]byte) (string, error) },
-) (httpHop, []byte, error) {
-	hop := httpHop{URL: u.Scheme + "://" + u.Host + reqPath, Method: "GET", Identity: identity}
+) (hop httpHop, body []byte, err error) {
+	hop = httpHop{URL: u.Scheme + "://" + u.Host + reqPath, Method: "GET", Identity: identity}
 
 	if policy == nil {
 		hop.Error = "no policy"
@@ -305,9 +433,12 @@ func (h HTTP) doRequest(
 		return hop, nil, fmt.Errorf("http: no policy")
 	}
 
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	dialer := policy.Dialer()
 	dialer.Timeout = timeout
-	conn, err := dialer.DialContext(ctx, "tcp", u.Host)
+	conn, err := dialer.DialContext(reqCtx, "tcp", u.Host)
 	if err != nil {
 		hop.Error = "dial: " + err.Error()
 		hop.Failed = true
@@ -332,13 +463,31 @@ func (h HTTP) doRequest(
 		NextProtos:         []string{"http/1.1"},
 	}
 	tconn := tls.Client(conn, tlsCfg)
-	if herr := tconn.HandshakeContext(ctx); herr != nil {
-		conn.Close()
+	if herr := tconn.HandshakeContext(reqCtx); herr != nil {
+		cerr := conn.Close()
 		hop.Error = "tls: " + herr.Error()
+		if cerr != nil && reqCtx.Err() == nil {
+			hop.Error += " (close: " + cerr.Error() + ")"
+		}
 		hop.Failed = true
 		return hop, nil, herr
 	}
-	defer tconn.Close()
+	stopClose := context.AfterFunc(reqCtx, func() { _ = conn.Close() })
+	defer stopClose()
+	defer func() {
+		if cerr := tconn.Close(); cerr != nil && err == nil && reqCtx.Err() == nil {
+			hop.Error = "close: " + cerr.Error()
+			hop.Failed = true
+			err = cerr
+		}
+	}()
+	if deadline, ok := reqCtx.Deadline(); ok {
+		if derr := conn.SetDeadline(deadline); derr != nil {
+			hop.Error = "deadline: " + derr.Error()
+			hop.Failed = true
+			return hop, nil, derr
+		}
+	}
 
 	// Credentials refused over TLS < 1.2 even on loopback.
 	if identity != "anonymous" {
@@ -445,9 +594,12 @@ func (h HTTP) maxRedirects() int {
 	return 5
 }
 
-func (h HTTP) timeout() time.Duration {
+func (h HTTP) timeout(in capture.Input) time.Duration {
 	if h.Timeout > 0 {
 		return h.Timeout
+	}
+	if in.Timeout > 0 {
+		return in.Timeout
 	}
 	return 10 * time.Second
 }
