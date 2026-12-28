@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"nyx/internal/manifest"
@@ -138,5 +139,22 @@ func TestRemovedWhenNewerRequestedSameSubjectIdentity(t *testing.T) {
 	}
 	if len(res.Removed) != 1 || res.Removed[0].ID != "obs_x" || len(res.Unknown) != 0 {
 		t.Fatalf("removed=%v unknown=%v, want removed obs_x", res.Removed, res.Unknown)
+	}
+}
+
+func TestLoadRejectsUnknownSchemaMajor(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "run")
+	writeTestRun(t, dir, []manifest.StageResult{{Stage: "http", Kind: manifest.KindCapture, Status: manifest.Complete}}, nil, `[]`)
+	path := filepath.Join(dir, "manifest.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = []byte(strings.Replace(string(b), `"schema":"2.0"`, `"schema":"1.0"`, 1))
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir); err == nil {
+		t.Fatal("Load accepted an unsupported schema major")
 	}
 }

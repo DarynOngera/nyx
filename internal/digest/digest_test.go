@@ -2,6 +2,8 @@ package digest
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -150,5 +152,37 @@ func TestDigestRejectsMandatoryEnvelopeOverBudget(t *testing.T) {
 	m.Target.Name = strings.Repeat("t", 100)
 	if _, err := Build(m, nil, Options{MaxBytes: 20, MaxParts: 1}); err == nil {
 		t.Fatal("Build accepted a budget smaller than the mandatory envelope")
+	}
+}
+
+func TestWritePartsRemovesStaleParts(t *testing.T) {
+	runDir := t.TempDir()
+	dir := filepath.Join(runDir, "digest")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"001.json", "002.json", "003.json"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(`{"stale":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	part := Digest{Schema: Schema, Target: "t", Run: "complete", Items: []Item{}}
+	if err := WriteParts(runDir, []Digest{part}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "002.json")); !os.IsNotExist(err) {
+		t.Errorf("stale part 002.json still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "003.json")); !os.IsNotExist(err) {
+		t.Errorf("stale part 003.json still exists: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "001.json")); err != nil || strings.Contains(string(b), "stale") {
+		t.Errorf("001.json was not replaced: %q, err %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "keep.txt")); err != nil {
+		t.Errorf("non-json file was removed: %v", err)
 	}
 }

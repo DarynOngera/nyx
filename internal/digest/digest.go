@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"nyx/internal/manifest"
 	"nyx/internal/obs"
@@ -245,15 +246,83 @@ func WriteParts(runDir string, parts []Digest) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	wanted := map[string]bool{}
 	for i, p := range parts {
 		b, err := json.MarshalIndent(p, "", "  ")
 		if err != nil {
 			return err
 		}
 		name := fmt.Sprintf("%03d.json", i+1)
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+		wanted[name] = true
+		if err := writeSynced(dir, name, b); err != nil {
 			return err
 		}
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || wanted[name] || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return syncDir(dir)
+}
+
+func writeSynced(dir, name string, data []byte) error {
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		return closeAndRemove(f, tmp, err)
+	}
+	if err := f.Sync(); err != nil {
+		return closeAndRemove(f, tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	return nil
+}
+
+func closeAndRemove(f *os.File, name string, orig error) error {
+	cerr := f.Close()
+	rerr := os.Remove(name)
+	if cerr != nil {
+		return fmt.Errorf("%w (close: %v)", orig, cerr)
+	}
+	if rerr != nil {
+		return fmt.Errorf("%w (remove: %v)", orig, rerr)
+	}
+	return orig
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		cerr := d.Close()
+		if cerr != nil {
+			return fmt.Errorf("%w (close: %v)", err, cerr)
+		}
+		return err
+	}
+	return d.Close()
 }

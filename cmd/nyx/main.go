@@ -135,14 +135,15 @@ func cmdDigest(args []string) int {
 	profilePath := fs.String("profile", "", "optional profile YAML; supplies digest_max_bytes/max_parts defaults")
 	maxBytes := fs.Int("max-bytes", 0, "max bytes per part (overrides profile)")
 	maxParts := fs.Int("max-parts", 0, "max number of parts (overrides profile)")
-	if err := fs.Parse(args); err != nil {
+	flagArgs, positional := splitDigestArgs(args)
+	if err := fs.Parse(flagArgs); err != nil {
 		return 1
 	}
-	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "digest: RUN_DIR required")
+	if fs.NArg() != 0 || len(positional) != 1 {
+		fmt.Fprintln(os.Stderr, "digest: exactly one RUN_DIR required")
 		return 1
 	}
-	runDir := fs.Arg(0)
+	runDir := positional[0]
 
 	r, err := loadRun(runDir)
 	if err != nil {
@@ -191,6 +192,33 @@ func cmdDigest(args []string) int {
 	}
 	fmt.Printf("wrote %d digest part(s) to %s/digest/\n", len(parts), runDir)
 	return 0
+}
+
+func splitDigestArgs(args []string) (flagArgs, positional []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			positional = append(positional, a)
+			continue
+		}
+		flagArgs = append(flagArgs, a)
+		name := strings.TrimLeft(a, "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		switch name {
+		case "baseline", "profile", "max-bytes", "max-parts":
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		}
+	}
+	return flagArgs, positional
 }
 
 func cmdDiff(args []string) int {
@@ -318,6 +346,9 @@ func loadManifest(dir string) (*manifest.Manifest, error) {
 	defer f.Close()
 	var m manifest.Manifest
 	if err := json.NewDecoder(f).Decode(&m); err != nil {
+		return nil, err
+	}
+	if err := manifest.ValidateSchema(m.Schema); err != nil {
 		return nil, err
 	}
 	return &m, nil

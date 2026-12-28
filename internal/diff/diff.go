@@ -45,6 +45,9 @@ func Load(dir string) (*Run, error) {
 	if err := json.Unmarshal(mb, &m); err != nil {
 		return nil, err
 	}
+	if err := manifest.ValidateSchema(m.Schema); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(filepath.Join(dir, "observations.jsonl"))
 	if err != nil {
 		return nil, err

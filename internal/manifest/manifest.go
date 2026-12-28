@@ -2,8 +2,11 @@ package manifest
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -58,7 +61,30 @@ type Manifest struct {
 	CreatedAt  time.Time     `json:"created_at"`
 }
 
-const SchemaVersion = "2.0"
+const (
+	SchemaMajor   = 2
+	SchemaVersion = "2.0"
+)
+
+// ValidateSchema refuses manifests whose schema major is not supported.
+func ValidateSchema(schema string) error {
+	majorStr, minorStr, ok := strings.Cut(schema, ".")
+	if !ok {
+		return fmt.Errorf("manifest: invalid schema %q", schema)
+	}
+	major, err := strconv.Atoi(majorStr)
+	if err != nil {
+		return fmt.Errorf("manifest: invalid schema %q", schema)
+	}
+	minor, err := strconv.Atoi(minorStr)
+	if err != nil || minor < 0 {
+		return fmt.Errorf("manifest: invalid schema %q", schema)
+	}
+	if major != SchemaMajor {
+		return fmt.Errorf("manifest: unsupported schema %q (want major %d)", schema, SchemaMajor)
+	}
+	return nil
+}
 
 func WriteAtomic(dir string, m *Manifest) error {
 	b, err := json.MarshalIndent(m, "", "  ")
