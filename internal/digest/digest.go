@@ -21,12 +21,13 @@ type Options struct {
 }
 
 type Item struct {
-	ID      string `json:"id"`
-	Rule    string `json:"rule"`
-	As      string `json:"as"`
-	Subject string `json:"subject"`
-	Value   any    `json:"value,omitempty"`
-	Count   int    `json:"count,omitempty"`
+	ID      string         `json:"id"`
+	Rule    string         `json:"rule"`
+	As      string         `json:"as"`
+	Subject string         `json:"subject"`
+	Key     map[string]any `json:"key,omitempty"`
+	Value   any            `json:"value,omitempty"`
+	Count   int            `json:"count,omitempty"`
 }
 
 type NotComplete struct {
@@ -74,25 +75,28 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 
 	shortLen := shortestPrefix(sorted)
 
-	// Group consecutive items with same (rule, identity, subject).
+	// Group consecutive items with equal rule, identity, subject, key and value.
 	type grp struct {
 		rule, identity, subject string
 		first                   obs.Observation
 		count                   int
 	}
 	var groups []grp
-	for _, o := range sorted {
-		if len(groups) > 0 {
-			last := &groups[len(groups)-1]
-			if last.rule == o.Rule && last.identity == o.Identity && last.subject == o.Subject {
-				last.count++
-				continue
-			}
+	var lastGroupKey string
+	for i, o := range sorted {
+		gk, err := groupingKey(o)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 && gk == lastGroupKey {
+			groups[len(groups)-1].count++
+			continue
 		}
 		groups = append(groups, grp{
 			rule: o.Rule, identity: o.Identity, subject: o.Subject,
 			first: o, count: 1,
 		})
+		lastGroupKey = gk
 	}
 
 	items := make([]Item, len(groups))
@@ -102,6 +106,7 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 			Rule:    g.rule,
 			As:      g.identity,
 			Subject: g.subject,
+			Key:     g.first.Key,
 			Value:   g.first.Value,
 		}
 		if g.count > 1 {
@@ -114,17 +119,29 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 	if m.Status != manifest.Complete {
 		runStatus = "incomplete"
 	}
-
-	total := len(items)
-	if total == 0 {
-		return []Digest{{
+	base := func(items []Item, omitted int) Digest {
+		if items == nil {
+			items = []Item{}
+		}
+		return Digest{
 			Schema:      Schema,
 			Target:      m.Target.Name,
 			Run:         runStatus,
 			NotComplete: notComplete,
-			Items:       []Item{},
-			Omitted:     0,
-		}}, nil
+			Items:       items,
+			Omitted:     omitted,
+		}
+	}
+
+	// The mandatory envelope must fit on its own, even with no entries.
+	empty := base(nil, 0)
+	if err := checkBudget(empty, opts.MaxBytes); err != nil {
+		return nil, err
+	}
+
+	total := len(items)
+	if total == 0 {
+		return []Digest{empty}, nil
 	}
 
 	var parts []Digest
@@ -132,43 +149,52 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 	for consumed < total && len(parts) < opts.MaxParts {
 		partItems := []Item{}
 		for i := consumed; i < total; i++ {
-			cand := Digest{
-				Schema:      Schema,
-				Target:      m.Target.Name,
-				Run:         runStatus,
-				NotComplete: notComplete,
-				Items:       append(append([]Item{}, partItems...), items[i]),
-				Omitted:     total - (i + 1),
-			}
-			b, _ := json.Marshal(cand)
-			if len(b) <= opts.MaxBytes {
-				partItems = append(partItems, items[i])
-			} else {
+			candItems := append(append([]Item{}, partItems...), items[i])
+			cand := base(candItems, total-(i+1))
+			if err := checkBudget(cand, opts.MaxBytes); err != nil {
 				break
 			}
+			partItems = candItems
 		}
 		if len(partItems) == 0 {
-			parts = append(parts, Digest{
-				Schema:      Schema,
-				Target:      m.Target.Name,
-				Run:         runStatus,
-				NotComplete: notComplete,
-				Items:       []Item{},
-				Omitted:     total,
-			})
+			emptyPart := base(nil, total-consumed)
+			if err := checkBudget(emptyPart, opts.MaxBytes); err != nil {
+				return nil, err
+			}
+			parts = append(parts, emptyPart)
 			break
 		}
-		parts = append(parts, Digest{
-			Schema:      Schema,
-			Target:      m.Target.Name,
-			Run:         runStatus,
-			NotComplete: notComplete,
-			Items:       partItems,
-			Omitted:     total - (consumed + len(partItems)),
-		})
+		part := base(partItems, total-(consumed+len(partItems)))
+		if err := checkBudget(part, opts.MaxBytes); err != nil {
+			return nil, err
+		}
+		parts = append(parts, part)
 		consumed += len(partItems)
 	}
 	return parts, nil
+}
+
+func groupingKey(o obs.Observation) (string, error) {
+	kb, err := json.Marshal(o.Key)
+	if err != nil {
+		return "", fmt.Errorf("digest: marshal key: %w", err)
+	}
+	vb, err := json.Marshal(o.Value)
+	if err != nil {
+		return "", fmt.Errorf("digest: marshal value: %w", err)
+	}
+	return o.Rule + "\x00" + o.Identity + "\x00" + o.Subject + "\x00" + string(kb) + "\x00" + string(vb), nil
+}
+
+func checkBudget(d Digest, maxBytes int) error {
+	b, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return fmt.Errorf("digest: marshal: %w", err)
+	}
+	if len(b) > maxBytes {
+		return fmt.Errorf("digest: %d bytes exceeds budget %d", len(b), maxBytes)
+	}
+	return nil
 }
 
 func effectiveInterest(o obs.Observation, baseline map[string]obs.Observation) int {
@@ -196,7 +222,7 @@ func truncID(id string, n int) string {
 }
 
 func shortestPrefix(oo []obs.Observation) int {
-	for n := 12; n <= 64; n++ {
+	for n := len("obs_") + 12; n <= 64; n++ {
 		seen := map[string]struct{}{}
 		coll := false
 		for _, o := range oo {
