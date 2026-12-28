@@ -3,7 +3,9 @@ package artifact
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -51,4 +53,46 @@ func (s *Store) List() ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// WriteStream copies up to maxBytes from r into the artifact store, hashing
+// while it writes. Inputs larger than maxBytes are rejected.
+func (s *Store) WriteStream(r io.Reader, maxBytes int64) (string, error) {
+	if err := os.MkdirAll(s.Dir(), 0o700); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(s.Dir(), ".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	cleanup := func(cause error) error {
+		cerr := f.Close()
+		rerr := os.Remove(tmp)
+		return errors.Join(cause, cerr, rerr)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return "", cleanup(err)
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return "", cleanup(err)
+	}
+	if n > maxBytes {
+		return "", cleanup(fmt.Errorf("artifact: input exceeds %d-byte limit", maxBytes))
+	}
+	if err := f.Sync(); err != nil {
+		return "", cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	hexSum := hex.EncodeToString(h.Sum(nil))
+	if err := os.Rename(tmp, filepath.Join(s.Dir(), hexSum)); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return hexSum, nil
 }
