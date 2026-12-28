@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,6 +109,74 @@ func TestSkippedSelectedStageMakesRunIncomplete(t *testing.T) {
 	}
 	if !foundSkipped {
 		t.Fatalf("http stage not skipped: %+v", m.Stages)
+	}
+}
+
+func TestPartialCaptureStillAnalyzesSuccessfulRequests(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bad" {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("server does not support hijacking")
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+			return
+		}
+		w.Header().Set("Strict-Transport-Security", "max-age=60")
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
+
+	sc := &scope.Scope{
+		AssessmentID:  "t",
+		AuthReference: "t",
+		AllowedHosts:  []string{"127.0.0.1"},
+		AllowedNets:   []string{"127.0.0.0/8"},
+		DataPolicy:    scope.LocalOnly,
+		Paths:         []string{"/bad"},
+	}
+	p := &profile.Profile{
+		TargetKind: target.KindWeb,
+		Analyze:    []string{"headers"},
+		Limits:     profile.Limits{RatePerMinute: 600, Timeout: 2 * time.Second},
+	}
+	runDir := filepath.Join(t.TempDir(), "run")
+	m, code, err := New(Config{
+		Target:     target.Target{Kind: target.KindWeb, Name: "test", Origin: srv.URL},
+		Scope:      sc,
+		Profile:    p,
+		RunDir:     runDir,
+		NyxVersion: "test",
+	}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 2 || m.Status != manifest.Partial {
+		t.Fatalf("code = %d, status = %q; want 2 and partial", code, m.Status)
+	}
+	statuses := map[string]manifest.Status{}
+	for _, st := range m.Stages {
+		statuses[st.Stage] = st.Status
+	}
+	if statuses["http"] != manifest.Partial {
+		t.Errorf("http stage = %q, want partial", statuses["http"])
+	}
+	if statuses["headers"] != manifest.Partial {
+		t.Errorf("headers stage = %q, want partial", statuses["headers"])
+	}
+	obsData, err := os.ReadFile(filepath.Join(runDir, "observations.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(obsData), `"rule":"web.header.hsts"`) ||
+		!strings.Contains(string(obsData), `"subject":"/"`) {
+		t.Fatalf("successful response was not analyzed:\n%s", obsData)
 	}
 }
 
