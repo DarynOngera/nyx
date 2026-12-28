@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,6 +42,15 @@ type Runner struct{ cfg Config }
 func New(c Config) *Runner { return &Runner{cfg: c} }
 
 func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
+	if r.cfg.Target.Kind == target.KindWeb {
+		u, err := url.Parse(r.cfg.Target.Origin)
+		if err != nil || u.Hostname() == "" {
+			return nil, 3, fmt.Errorf("target: invalid web origin %q", r.cfg.Target.Origin)
+		}
+		if err := r.cfg.Scope.TargetHostAllowed(u.Hostname()); err != nil {
+			return nil, 3, err
+		}
+	}
 	if err := os.MkdirAll(r.cfg.RunDir, 0o700); err != nil {
 		return nil, 1, err
 	}

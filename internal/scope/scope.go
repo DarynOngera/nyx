@@ -90,6 +90,11 @@ func (s *Scope) validate(now time.Time) error {
 	if s.TimeWindow.NotAfter != nil && now.After(*s.TimeWindow.NotAfter) {
 		return errors.New("scope: now is after window")
 	}
+	for _, h := range append(append([]string{}, s.AllowedHosts...), s.ExcludedHosts...) {
+		if _, err := NormalizeHost(h); err != nil {
+			return err
+		}
+	}
 	seen := map[string]bool{}
 	for _, id := range s.Identities {
 		if id.Name == "" {
