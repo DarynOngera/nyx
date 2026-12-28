@@ -74,7 +74,7 @@ func WriteAtomic(dir string, m *Manifest) error {
 
 func (m *Manifest) OverallStatus() Status {
 	for _, s := range m.Stages {
-		if s.Status == Failed || s.Status == Partial {
+		if s.Status != Complete {
 			return Partial
 		}
 	}

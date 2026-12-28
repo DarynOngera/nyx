@@ -307,15 +307,7 @@ func findDigestParts(runDir string) ([]string, error) {
 }
 
 func loadRun(dir string) (*diff.Run, error) {
-	m, err := loadManifest(dir)
-	if err != nil {
-		return nil, err
-	}
-	oo, err := loadObservations(dir)
-	if err != nil {
-		return nil, err
-	}
-	return &diff.Run{Dir: dir, Manifest: m, Observations: oo}, nil
+	return diff.Load(dir)
 }
 
 func loadManifest(dir string) (*manifest.Manifest, error) {

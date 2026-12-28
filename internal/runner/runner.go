@@ -127,11 +127,17 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 
 	for _, a := range cl.analyzers {
 		depOK, depReason := true, ""
+		depPartial := false
 		for _, dep := range a.Needs() {
-			if res, ok := captureResults[dep]; !ok || res.Status != manifest.Complete {
+			res, ok := captureResults[dep]
+			if !ok || res.Status == manifest.Failed || res.Status == manifest.Skipped {
 				depOK = false
-				depReason = fmt.Sprintf("dependency %s not complete", dep)
+				depReason = fmt.Sprintf("dependency %s not usable (%s)", dep, res.Status)
 				break
+			}
+			if res.Status == manifest.Partial {
+				depPartial = true
+				depReason = fmt.Sprintf("dependency %s partial", dep)
 			}
 		}
 		if !depOK {
@@ -145,13 +151,18 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		}
 
 		workerObs, status, reason := r.runAnalyzer(ctx, a.Name())
+		if status == manifest.Complete && depPartial {
+			status, reason = manifest.Partial, depReason
+		}
 		analyzeResults[a.Name()] = manifest.StageResult{
 			Stage: a.Name(), Kind: manifest.KindAnalyzer,
 			Status: status, Reason: reason,
 			Determinism:    manifest.Determinism(a.Determinism()),
 			RuleSetVersion: a.RuleSetVersion(),
 		}
-		allObs = append(allObs, workerObs...)
+		if status != manifest.Failed {
+			allObs = append(allObs, workerObs...)
+		}
 	}
 
 	// Mask identity secrets in observation values only (D-05).

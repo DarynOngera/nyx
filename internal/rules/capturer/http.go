@@ -38,6 +38,7 @@ type httpHop struct {
 	Location string `json:"location,omitempty"`
 	Artifact string `json:"artifact,omitempty"`
 	Error    string `json:"error,omitempty"`
+	Failed   bool   `json:"failed,omitempty"`
 }
 
 func (h HTTP) Capture(ctx context.Context, in capture.Input) (*capture.Record, error) {
@@ -63,7 +64,8 @@ func (h HTTP) captureCrawl(ctx context.Context, in capture.Input) (*capture.Reco
 		hops = append(hops, chainHops...)
 		artifacts = append(artifacts, chainArtifacts...)
 	}
-	return h.finishRecord(artifacts, hops, "", "")
+	status, notes := requestStatus(hops)
+	return h.finishRecord(artifacts, hops, status, notes)
 }
 
 func (h HTTP) captureAuthenticated(ctx context.Context, in capture.Input) (*capture.Record, error) {
@@ -179,13 +181,32 @@ func (h HTTP) captureAuthenticated(ctx context.Context, in capture.Input) (*capt
 			break
 		}
 	}
+	var preFailed []string
+	for _, id := range in.Identities {
+		if !preOK[id.Name] {
+			preFailed = append(preFailed, id.Name)
+		}
+	}
 	var status, notes string
 	if len(in.Identities) > 0 && !anyPre {
 		status = "skipped"
 		notes = "session pre-check failed for all identities"
+	} else if len(preFailed) > 0 {
+		status = "partial"
+		notes = "session pre-check failed for " + strings.Join(preFailed, ",")
 	} else if postFailed != "" {
 		status = "partial"
 		notes = "post-check failed for " + postFailed
+	}
+	if rs, rn := requestStatus(hops); rs == "failed" {
+		status, notes = "failed", rn
+	} else if rs == "partial" {
+		status = "partial"
+		if notes == "" {
+			notes = rn
+		} else {
+			notes += "; " + rn
+		}
 	}
 	return h.finishRecord(artifacts, hops, status, notes)
 }
@@ -280,6 +301,7 @@ func (h HTTP) doRequest(
 
 	if policy == nil {
 		hop.Error = "no policy"
+		hop.Failed = true
 		return hop, nil, fmt.Errorf("http: no policy")
 	}
 
@@ -288,6 +310,7 @@ func (h HTTP) doRequest(
 	conn, err := dialer.DialContext(ctx, "tcp", u.Host)
 	if err != nil {
 		hop.Error = "dial: " + err.Error()
+		hop.Failed = true
 		return hop, nil, err
 	}
 
@@ -312,6 +335,7 @@ func (h HTTP) doRequest(
 	if herr := tconn.HandshakeContext(ctx); herr != nil {
 		conn.Close()
 		hop.Error = "tls: " + herr.Error()
+		hop.Failed = true
 		return hop, nil, herr
 	}
 	defer tconn.Close()
@@ -321,6 +345,7 @@ func (h HTTP) doRequest(
 		st := tconn.ConnectionState()
 		if st.Version < tls.VersionTLS12 {
 			hop.Error = fmt.Sprintf("credentials refused: tls 0x%04x < 1.2", st.Version)
+			hop.Failed = true
 			return hop, nil, fmt.Errorf("http: %s", hop.Error)
 		}
 	}
@@ -338,6 +363,7 @@ func (h HTTP) doRequest(
 
 	if _, werr := tconn.Write(reqBuf.Bytes()); werr != nil {
 		hop.Error = "write: " + werr.Error()
+		hop.Failed = true
 		return hop, nil, werr
 	}
 
@@ -346,10 +372,21 @@ func (h HTTP) doRequest(
 	resp, rerr := http.ReadResponse(bufio.NewReader(tee), nil)
 	if rerr != nil {
 		hop.Error = "read: " + rerr.Error()
+		hop.Failed = true
 		return hop, nil, rerr
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-	resp.Body.Close()
+	body, berr := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	cerr := resp.Body.Close()
+	if berr != nil {
+		hop.Error = "read body: " + berr.Error()
+		hop.Failed = true
+		return hop, nil, berr
+	}
+	if cerr != nil {
+		hop.Error = "close body: " + cerr.Error()
+		hop.Failed = true
+		return hop, nil, cerr
+	}
 
 	if loc := resp.Header.Get("Location"); loc != "" {
 		hop.Location = loc
@@ -358,11 +395,28 @@ func (h HTTP) doRequest(
 	sha, serr := store.Write(raw.Bytes())
 	if serr != nil {
 		hop.Error = "store: " + serr.Error()
+		hop.Failed = true
 		return hop, body, serr
 	}
 	hop.Status = resp.StatusCode
 	hop.Artifact = sha
 	return hop, body, nil
+}
+
+func requestStatus(hops []httpHop) (string, string) {
+	total, failed := len(hops), 0
+	for _, h := range hops {
+		if h.Failed {
+			failed++
+		}
+	}
+	if total > 0 && failed == total {
+		return "failed", fmt.Sprintf("all %d HTTP request(s) failed", total)
+	}
+	if failed > 0 {
+		return "partial", fmt.Sprintf("%d of %d HTTP request(s) failed", failed, total)
+	}
+	return "", ""
 }
 
 func (h HTTP) finishRecord(artifacts []string, hops []httpHop, status, notes string) (*capture.Record, error) {
