@@ -1,0 +1,104 @@
+# Nyx
+
+Reproducible security triage for web applications and binaries, on Linux. One command, one target, one run directory of facts you can diff and hand to the next step.
+
+> **Pre-release (0.4.0-dev). Do not use on client systems yet.** `allowed_hosts` / `excluded_hosts` and path `exclude` patterns are not enforced, failed requests can be reported as `complete`, and credentials can leak to handoff commands and saved captures. See [Known issues](#known-issues).
+
+Use it only on systems you are authorized to test.
+
+## Build
+
+Requires Go 1.27.5 or later.
+
+```sh
+go build -o nyx ./cmd/nyx
+```
+
+## Quick start
+
+```sh
+# Binary (the file is never executed)
+./nyx run --profile examples/binary-profile.yaml \
+          --scope examples/binary-scope.yaml \
+          --target ./nyx --out runs/demo
+
+cat runs/demo/observations.jsonl
+```
+
+For a web target, copy `examples/web-scope.yaml`, set your own authorization reference and host, then:
+
+```sh
+./nyx run --profile examples/web-profile.yaml --scope my-scope.yaml \
+          --target https://app.example.test --out runs/app-01
+```
+
+## Commands
+
+| Command                                                                       | Purpose                                              |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `nyx run --profile F --scope F --target T --out DIR [--name N] [--handoff H]` | Run triage into an empty directory                   |
+| `nyx diff RUN_A RUN_B`                                                        | Added, removed, changed, unknown                     |
+| `nyx digest [--baseline RUN] [--max-bytes N] [--max-parts N] RUN`             | Rebuild the short summary. Flags go **before** `RUN` |
+| `nyx handoff NAME RUN`                                                        | Pass the digest to your own command                  |
+| `nyx version`                                                                 | Version                                              |
+
+Exit codes: `0` complete, `1` error, `2` incomplete, `3` refused.
+
+## Configuration
+
+**Scope** says what you are allowed to do: authorization reference, time window, hosts, networks, paths, identities and data policy. Private and loopback addresses must be listed in `allowed_networks`.
+
+**Profile** says what to run: target type, analyzers and limits.
+
+**Authenticated runs** add identities to the scope. Secrets are referenced, never written in the file:
+
+```yaml
+identities:
+  - name: user
+    header: { Authorization: "env:NYX_USER_TOKEN" } # or file:/path (mode 0600)
+    check: { url: /api/me, expect_status: 200 }
+paths: [/api/me, /api/orders]
+```
+
+See `examples/web-auth-scope.yaml`.
+
+**Handoffs** live in `~/.config/nyx/handoffs.yaml`:
+
+```yaml
+handoffs:
+  review:
+    dir: /home/you/tools
+    argv: [./review.sh, "{digest}"]
+    models: local # "cloud" is refused when data_policy is local-only
+```
+
+## Output
+
+```text
+runs/app-01/
+  manifest.json        what ran and whether each stage completed
+  observations.jsonl   one fact per line, with evidence and a stable ID
+  captures.jsonl       request records
+  artifacts/<sha256>   raw responses or the input file
+  digest/001.json      ranked summary
+```
+
+Treat run directories as sensitive: they can contain tokens and client data. Text taken from a target is untrusted, including when a model reads it.
+
+## Known issues
+
+Besides those above:
+
+- A token can be sent without certificate verification to a hostname starting with `127.`.
+- Identical responses can be attributed to the wrong path or identity.
+- Digests can exceed their size limit and omit cookie names; old digest parts are not removed.
+- Unknown fields in YAML files are silently ignored.
+
+Details and fixes: [docs/NYX_DESIGN.md](docs/NYX_DESIGN.md), section 0.
+
+## Development
+
+```sh
+go vet ./... && go test ./...
+bash tests/intergration.sh      # needs python3 and openssl; uses 127.0.0.1:8443
+```
