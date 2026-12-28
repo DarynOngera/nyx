@@ -3,6 +3,7 @@ package capturer
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -11,7 +12,10 @@ import (
 	"nyx/internal/capture"
 )
 
-type TLS struct{ Timeout time.Duration }
+type TLS struct {
+	Timeout time.Duration
+	RootCAs *x509.CertPool
+}
 
 func (TLS) Name() string                     { return "tls" }
 func (TLS) Needs() []string                  { return []string{"resolve"} }
@@ -30,6 +34,9 @@ func (t TLS) Capture(ctx context.Context, in capture.Input) (*capture.Record, er
 		timeout = 10 * time.Second
 	}
 
+	if in.Policy == nil {
+		return nil, fmt.Errorf("tls: no policy")
+	}
 	d := in.Policy.Dialer()
 	d.Timeout = timeout
 	conn, err := d.DialContext(ctx, "tcp", u.Host)
@@ -40,37 +47,71 @@ func (t TLS) Capture(ctx context.Context, in capture.Input) (*capture.Record, er
 	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS10, // capture legacy servers
 		ServerName:         u.Hostname(),
-		InsecureSkipVerify: true, // we verify manually below
+		InsecureSkipVerify: true, // we verify explicitly below
 		NextProtos:         []string{"http/1.1"},
 	}
 	tc := tls.Client(conn, cfg)
 	if herr := tc.HandshakeContext(ctx); herr != nil {
-		conn.Close()
-		b, _ := json.Marshal(map[string]any{"handshake_error": herr.Error()})
-		sha, _ := in.Store.Write(b)
+		cerr := conn.Close()
+		b, merr := json.Marshal(map[string]any{"handshake_error": herr.Error()})
+		if merr != nil {
+			return nil, fmt.Errorf("tls: marshal handshake error: %w", merr)
+		}
+		sha, werr := in.Store.Write(b)
+		if werr != nil {
+			return nil, fmt.Errorf("tls: store handshake error: %w", werr)
+		}
+		if cerr != nil {
+			return nil, fmt.Errorf("tls: close after handshake error: %w", cerr)
+		}
 		return &capture.Record{Stage: "tls", Artifacts: []string{sha}, Notes: "handshake failed"}, nil
 	}
-	defer tc.Close()
 
 	st := tc.ConnectionState()
+	closeErr := tc.Close()
+	if closeErr != nil {
+		return nil, fmt.Errorf("tls: close: %w", closeErr)
+	}
+	verified := false
+	verificationError := ""
 	info := map[string]any{
 		"version":    tlsVersionName(st.Version),
 		"cipher":     tls.CipherSuiteName(st.CipherSuite),
-		"verified":   st.VerifiedChains != nil,
+		"verified":   verified,
 		"peer_count": len(st.PeerCertificates),
 	}
 	if len(st.PeerCertificates) > 0 {
 		leaf := st.PeerCertificates[0]
+		intermediates := x509.NewCertPool()
+		for _, cert := range st.PeerCertificates[1:] {
+			intermediates.AddCert(cert)
+		}
+		if _, verr := leaf.Verify(x509.VerifyOptions{
+			DNSName:       u.Hostname(),
+			Intermediates: intermediates,
+			Roots:         t.RootCAs,
+		}); verr != nil {
+			verificationError = verr.Error()
+		} else {
+			verified = true
+		}
+		info["verified"] = verified
 		info["subject"] = leaf.Subject.String()
 		info["issuer"] = leaf.Issuer.String()
 		info["not_before"] = leaf.NotBefore.UTC().Format(time.RFC3339)
 		info["not_after"] = leaf.NotAfter.UTC().Format(time.RFC3339)
 		info["dns_names"] = leaf.DNSNames
+		if verificationError != "" {
+			info["verification_error"] = verificationError
+		}
 	}
-	b, _ := json.Marshal(info)
+	b, err := json.Marshal(info)
+	if err != nil {
+		return nil, fmt.Errorf("tls: marshal: %w", err)
+	}
 	sha, err := in.Store.Write(b)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("tls: store: %w", err)
 	}
 	return &capture.Record{Stage: "tls", Artifacts: []string{sha}}, nil
 }
