@@ -3,14 +3,27 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"nyx/internal/digest"
 	"nyx/internal/manifest"
 	"nyx/internal/obs"
+	"nyx/internal/worker"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) >= 2 && os.Args[1] == "__worker" {
+		os.Exit(worker.Main(os.Args[2:]))
+	}
+	os.Exit(m.Run())
+}
 
 func TestHandoffHelper(t *testing.T) {
 	idx := -1
@@ -190,5 +203,110 @@ func TestDigestRejectsBaselineSchemaMajorMismatch(t *testing.T) {
 	}})
 	if code := cmdDigest([]string{"--baseline", baseDir, runDir}); code == 0 {
 		t.Fatal("digest accepted a baseline with a different schema major")
+	}
+}
+
+func TestHandoffReadsDigestHelper(t *testing.T) {
+	idx := -1
+	for i, a := range os.Args {
+		if a == "--" {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 || idx+2 >= len(os.Args) {
+		return
+	}
+	marker, digestPath := os.Args[idx+1], os.Args[idx+2]
+	b, err := os.ReadFile(digestPath)
+	if err != nil {
+		b = []byte("ERROR: " + err.Error())
+	}
+	if err := os.WriteFile(marker, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunRelativeOutWithAbsoluteHandoffDir(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Strict-Transport-Security", "max-age=60")
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
+
+	parent := t.TempDir()
+	handoffDir := filepath.Join(parent, "handoff-work")
+	if err := os.MkdirAll(handoffDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(parent, "marker")
+	cfgPath := filepath.Join(parent, "handoffs.yaml")
+	cfg := fmt.Sprintf(`handoffs:
+  localtest:
+    dir: %s
+    argv: [%q, "-test.run=^TestHandoffReadsDigestHelper$", "--", %q, "{digest}"]
+    models: local
+`, handoffDir, os.Args[0], marker)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NYX_HANDOFFS", cfgPath)
+
+	scopePath := filepath.Join(parent, "scope.yaml")
+	scopeYAML := fmt.Sprintf(`assessment_id: t
+authorization_reference: t
+allowed_hosts: [127.0.0.1]
+allowed_networks: [127.0.0.0/8]
+data_policy: local-only
+`)
+	if err := os.WriteFile(scopePath, []byte(scopeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := filepath.Join(parent, "profile.yaml")
+	profileYAML := `target: web
+analyze: [headers]
+limits:
+  rate_per_minute: 6000
+  concurrency: 1
+  timeout: 2s
+`
+	if err := os.WriteFile(profilePath, []byte(profileYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(parent); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(oldwd)
+
+	code := cmdRun([]string{
+		"--profile", profilePath,
+		"--scope", scopePath,
+		"--target", srv.URL,
+		"--out", "relative-run",
+		"--handoff", "localtest",
+	})
+	if code != 0 {
+		t.Fatalf("cmdRun returned %d", code)
+	}
+	b, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("handoff did not run: %v", err)
+	}
+	if strings.HasPrefix(string(b), "ERROR:") {
+		t.Fatalf("handoff could not read digest: %s", b)
+	}
+	var d digest.Digest
+	if err := json.Unmarshal(b, &d); err != nil {
+		t.Fatalf("handoff received invalid digest %q: %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(parent, "relative-run", "digest", "001.json")); err != nil {
+		t.Fatalf("relative run digest missing: %v", err)
 	}
 }
