@@ -2,7 +2,7 @@
 
 Reproducible security triage for web applications and binaries, on Linux. One command, one target, one run directory of facts you can diff and hand to the next step.
 
-> **Pre-release (0.4.0-dev). Do not use on client systems yet.** `allowed_hosts` / `excluded_hosts` and path `exclude` patterns are not enforced, failed requests can be reported as `complete`, and credentials can leak to handoff commands and saved captures. See [Known issues](#known-issues).
+> **Pre-release (0.4.0-dev). Do not use on client systems yet.** Milestone 4.1 hardening is applied, but raw captures and artifacts still contain credentials and target data (D-05, no redaction). Treat every run directory as a credential store. See [Known issues](#known-issues).
 
 Use it only on systems you are authorized to test.
 
@@ -38,7 +38,7 @@ For a web target, copy `examples/web-scope.yaml`, set your own authorization ref
 | ----------------------------------------------------------------------------- | ---------------------------------------------------- |
 | `nyx run --profile F --scope F --target T --out DIR [--name N] [--handoff H]` | Run triage into an empty directory                   |
 | `nyx diff RUN_A RUN_B`                                                        | Added, removed, changed, unknown                     |
-| `nyx digest [--baseline RUN] [--max-bytes N] [--max-parts N] RUN`             | Rebuild the short summary. Flags go **before** `RUN` |
+| `nyx digest RUN [--baseline RUN] [--max-bytes N] [--max-parts N] [--profile F]` | Rebuild the short summary. Flags may go before or after `RUN` |
 | `nyx handoff NAME RUN`                                                        | Pass the digest to your own command                  |
 | `nyx version`                                                                 | Version                                              |
 
@@ -46,9 +46,9 @@ Exit codes: `0` complete, `1` error, `2` incomplete, `3` refused.
 
 ## Configuration
 
-**Scope** says what you are allowed to do: authorization reference, time window, hosts, networks, paths, identities and data policy. Private and loopback addresses must be listed in `allowed_networks`.
+**Scope** says what you are allowed to do: authorization reference, time window, hosts, networks, paths, identities and data policy. Private and loopback addresses must be listed in `allowed_networks`. `allowed_hosts`, `excluded_hosts` and `exclude` are enforced before traffic is sent and on every redirect and session check.
 
-**Profile** says what to run: target type, analyzers and limits.
+**Profile** says what to run: target type, analyzers and limits. `rate_per_minute` applies to all target-facing requests, `timeout` applies to each request, and `concurrency` bounds parallel independent requests. YAML files reject unknown fields and trailing documents.
 
 **Authenticated runs** add identities to the scope. Secrets are referenced, never written in the file:
 
@@ -83,22 +83,22 @@ runs/app-01/
   digest/001.json      ranked summary
 ```
 
-Treat run directories as sensitive: they can contain tokens and client data. Text taken from a target is untrusted, including when a model reads it.
+Run directories are schema `2.0`. `diff` and `digest --baseline` reject manifests or digests from an incompatible schema major, including older `1.x` runs. `digest` rewrites `RUN/digest/` in place and removes stale parts; `--baseline` changes ordering only.
+
+Treat run directories as sensitive: raw captures and artifacts can contain tokens and client data. Text taken from a target is untrusted, including when a model reads it.
 
 ## Known issues
 
-Besides those above:
-
-- A token can be sent without certificate verification to a hostname starting with `127.`.
-- Identical responses can be attributed to the wrong path or identity.
-- Digests can exceed their size limit and omit cookie names; old digest parts are not removed.
-- Unknown fields in YAML files are silently ignored.
-
-Details and fixes: [docs/NYX_DESIGN.md](docs/NYX_DESIGN.md), section 0.
+- **No redaction before write (D-05 retained):** supplied secrets are masked in observations, digests, manifests and captures metadata, and are excluded from handoff environments, but raw response artifacts can still contain them. Do not share run directories without reviewing them.
+- **Baseline digest output location:** design section 8.2 calls for writing a digest against a baseline outside the run directory; no flag or output mechanism was added in 4.1, so `digest` updates the run directory in place.
+- **No link crawling:** anonymous capture requests `/` plus configured paths only.
+- **All-request-failed status:** the capture stage is recorded as `failed` and dependents as `skipped`; the run exits `2` (incomplete).
 
 ## Development
 
 ```sh
-go vet ./... && go test ./...
+gofmt -l .
+go vet ./...
+go test -race ./...
 bash tests/intergration.sh      # needs python3 and openssl; uses 127.0.0.1:8443
 ```
