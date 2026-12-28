@@ -43,6 +43,9 @@ type Runner struct{ cfg Config }
 func New(c Config) *Runner { return &Runner{cfg: c} }
 
 func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
 	if r.cfg.Target.Kind == target.KindWeb {
 		u, err := url.Parse(r.cfg.Target.Origin)
 		if err != nil || u.Hostname() == "" {
@@ -79,6 +82,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	var targetIdentity string
 
 	for _, c := range cl.capturers {
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
 		rec, cerr := c.Capture(ctx, capture.Input{
 			Target:        r.cfg.Target,
 			Scope:         r.cfg.Scope,
@@ -90,6 +96,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 			Concurrency:   r.cfg.Profile.Limits.Concurrency,
 			Timeout:       r.cfg.Profile.Limits.Timeout,
 		})
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
 		if cerr != nil {
 			captureResults[c.Name()] = manifest.StageResult{
 				Stage: c.Name(), Kind: manifest.KindCapture,
@@ -123,6 +132,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		targetIdentity = r.cfg.Target.Origin
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
 	if err := writeCaptures(r.cfg.RunDir, records); err != nil {
 		return nil, 1, err
 	}
@@ -132,6 +144,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	var allObs []obs.Observation
 
 	for _, a := range cl.analyzers {
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
 		depOK, depReason := true, ""
 		depPartial := false
 		for _, dep := range a.Needs() {
@@ -157,6 +172,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		}
 
 		workerObs, status, reason := r.runAnalyzer(ctx, a.Name())
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
 		if status == manifest.Complete && depPartial {
 			status, reason = manifest.Partial, depReason
 		}
@@ -200,6 +218,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
 	if err := writeObservations(r.cfg.RunDir, allObs); err != nil {
 		return nil, 1, err
 	}
@@ -232,16 +253,27 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	})
 	m.Status = m.OverallStatus()
 
-	if err := manifest.WriteAtomic(r.cfg.RunDir, m); err != nil {
+	// --- digest (derived, before the manifest) ---
+	parts, err := digest.Build(m, allObs, digest.Options{
+		MaxBytes: r.cfg.Profile.Limits.DigestMaxBytes,
+		MaxParts: r.cfg.Profile.Limits.DigestMaxParts,
+	})
+	if err != nil {
+		return nil, 1, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
+	if err := digest.WriteParts(r.cfg.RunDir, parts); err != nil {
 		return nil, 1, err
 	}
 
-	// --- digest (derived, after manifest) ---
-	if parts, derr := digest.Build(m, allObs, digest.Options{
-		MaxBytes: r.cfg.Profile.Limits.DigestMaxBytes,
-		MaxParts: r.cfg.Profile.Limits.DigestMaxParts,
-	}); derr == nil {
-		_ = digest.WriteParts(r.cfg.RunDir, parts)
+	// Manifest is written last; an interrupted run leaves no manifest.
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
+	if err := manifest.WriteAtomic(r.cfg.RunDir, m); err != nil {
+		return nil, 1, err
 	}
 
 	code := 0
