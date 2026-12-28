@@ -1,6 +1,10 @@
 package scope
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestTargetHostAllowed(t *testing.T) {
 	s := &Scope{
@@ -23,5 +27,38 @@ func TestNormalizeHostRejectsPortAndScheme(t *testing.T) {
 		if _, err := NormalizeHost(h); err == nil {
 			t.Errorf("%q: expected error", h)
 		}
+	}
+}
+
+func writeScopeFile(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scope.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadRejectsUnknownScopeField(t *testing.T) {
+	path := writeScopeFile(t, `assessment_id: t
+authorization_reference: t
+data_policy: local-only
+exclud: ["*logout*"]
+`)
+	if _, err := Load(path); err == nil {
+		t.Fatal("scope accepted unknown field exclud")
+	}
+}
+
+func TestLoadRejectsTrailingScopeDocument(t *testing.T) {
+	path := writeScopeFile(t, `assessment_id: t
+authorization_reference: t
+data_policy: local-only
+---
+assessment_id: other
+authorization_reference: t
+`)
+	if _, err := Load(path); err == nil {
+		t.Fatal("scope accepted a trailing YAML document")
 	}
 }

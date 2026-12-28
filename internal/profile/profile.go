@@ -1,8 +1,10 @@
 package profile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -32,7 +34,7 @@ func Load(path string) (*Profile, error) {
 		return nil, err
 	}
 	var p Profile
-	if err := yaml.Unmarshal(data, &p); err != nil {
+	if err := decodeStrict(data, &p); err != nil {
 		return nil, fmt.Errorf("profile: %w", err)
 	}
 	if err := p.validate(); err != nil {
@@ -64,6 +66,25 @@ func (p *Profile) validate() error {
 	}
 	if p.Limits.DigestMaxParts <= 0 {
 		p.Limits.DigestMaxParts = 1
+	}
+	return nil
+}
+
+func decodeStrict(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil {
+		if err == io.EOF {
+			return nil
+		}
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("multiple YAML documents")
+		}
+		return err
 	}
 	return nil
 }

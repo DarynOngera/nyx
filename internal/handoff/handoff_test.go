@@ -129,3 +129,38 @@ func TestLoadConfigRejectsUnknownModel(t *testing.T) {
 		t.Fatal("unknown models value accepted")
 	}
 }
+
+func writeHandoffConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "handoffs.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NYX_HANDOFFS", path)
+	return path
+}
+
+func TestLoadConfigRejectsUnknownHandoffField(t *testing.T) {
+	writeHandoffConfig(t, `handoffs:
+  x:
+    argv: [true]
+    models: local
+    command: evil
+`)
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("handoff config accepted unknown field")
+	}
+}
+
+func TestLoadConfigRejectsTrailingHandoffDocument(t *testing.T) {
+	writeHandoffConfig(t, `handoffs:
+  x:
+    argv: [true]
+    models: local
+---
+handoffs: {}
+`)
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("handoff config accepted a trailing YAML document")
+	}
+}

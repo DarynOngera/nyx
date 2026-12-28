@@ -1,11 +1,13 @@
 package scope
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -59,7 +61,7 @@ func Load(path string) (*Scope, error) {
 		return nil, err
 	}
 	var s Scope
-	if err := yaml.Unmarshal(data, &s); err != nil {
+	if err := decodeStrict(data, &s); err != nil {
 		return nil, fmt.Errorf("scope: %w", err)
 	}
 	if s.DataPolicy == "" {
@@ -136,4 +138,23 @@ func (s *Scope) computeHash() string {
 	})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func decodeStrict(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil {
+		if err == io.EOF {
+			return nil
+		}
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("multiple YAML documents")
+		}
+		return err
+	}
+	return nil
 }

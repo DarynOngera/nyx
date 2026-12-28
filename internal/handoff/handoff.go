@@ -1,7 +1,9 @@
 package handoff
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +38,7 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	var c Config
-	if err := yaml.Unmarshal(data, &c); err != nil {
+	if err := decodeStrict(data, &c); err != nil {
 		return nil, fmt.Errorf("handoff: %w", err)
 	}
 	for name, e := range c.Handoffs {
@@ -96,4 +98,23 @@ func handoffEnv() []string {
 		}
 	}
 	return env
+}
+
+func decodeStrict(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil {
+		if err == io.EOF {
+			return nil
+		}
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("multiple YAML documents")
+		}
+		return err
+	}
+	return nil
 }
