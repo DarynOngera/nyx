@@ -56,6 +56,10 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 			return nil, 3, err
 		}
 	}
+	cl, err := r.resolveClosure()
+	if err != nil {
+		return nil, 3, err
+	}
 	if err := os.MkdirAll(r.cfg.RunDir, 0o700); err != nil {
 		return nil, 1, err
 	}
@@ -72,10 +76,6 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	if err != nil {
 		return nil, 3, err
 	}
-	cl, err := r.resolveClosure()
-	if err != nil {
-		return nil, 3, err
-	}
 
 	// --- capture phase ---
 	captureResults := map[string]manifest.StageResult{}
@@ -85,6 +85,29 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	for _, c := range cl.capturers {
 		if err := ctx.Err(); err != nil {
 			return nil, 1, err
+		}
+		depOK, depReason := true, ""
+		depPartial := false
+		for _, dep := range c.Needs() {
+			res, ok := captureResults[dep]
+			if !ok || res.Status == manifest.Failed || res.Status == manifest.Skipped {
+				depOK = false
+				depReason = fmt.Sprintf("dependency %s not usable (%s)", dep, res.Status)
+				break
+			}
+			if res.Status == manifest.Partial {
+				depPartial = true
+				depReason = fmt.Sprintf("dependency %s partial", dep)
+			}
+		}
+		if !depOK {
+			captureResults[c.Name()] = manifest.StageResult{
+				Stage: c.Name(), Kind: manifest.KindCapture,
+				Status: manifest.Skipped, Reason: depReason,
+				Determinism: manifest.Determinism(c.Determinism()),
+				AutoAdded:   cl.autoAdded[c.Name()],
+			}
+			continue
 		}
 		rec, cerr := c.Capture(ctx, capture.Input{
 			Target:        r.cfg.Target,
@@ -119,9 +142,14 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		case "failed":
 			status = manifest.Failed
 		}
+		reason := rec.Notes
+		if status == manifest.Complete && depPartial {
+			status = manifest.Partial
+			reason = depReason
+		}
 		captureResults[c.Name()] = manifest.StageResult{
 			Stage: c.Name(), Kind: manifest.KindCapture,
-			Status: status, Reason: rec.Notes,
+			Status: status, Reason: reason,
 			Determinism: manifest.Determinism(c.Determinism()),
 			AutoAdded:   cl.autoAdded[c.Name()],
 		}
@@ -168,6 +196,7 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 				Status: manifest.Skipped, Reason: depReason,
 				Determinism:    manifest.Determinism(a.Determinism()),
 				RuleSetVersion: a.RuleSetVersion(),
+				AutoAdded:      cl.autoAdded[a.Name()],
 			}
 			continue
 		}
@@ -192,6 +221,7 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 			Status: status, Reason: reason,
 			Determinism:    manifest.Determinism(a.Determinism()),
 			RuleSetVersion: a.RuleSetVersion(),
+			AutoAdded:      cl.autoAdded[a.Name()],
 		}
 		if status != manifest.Failed {
 			allObs = append(allObs, workerObs...)
@@ -374,15 +404,69 @@ func (r *Runner) resolveClosure() (*closure, error) {
 		byCapturer[c.Name()] = c
 	}
 
+	selectedTools := map[string]rules.Tool{}
+	var toolOrder []rules.Tool
+	for _, name := range r.cfg.Profile.Tools {
+		tool, ok := rules.ToolByName(name)
+		if !ok {
+			return nil, fmt.Errorf("profile: unknown tool %q", name)
+		}
+		if _, dup := selectedTools[tool.Name]; dup {
+			return nil, fmt.Errorf("profile: duplicate tool %q", tool.Name)
+		}
+		if !tool.AllowsTarget(r.cfg.Target.Kind) {
+			if len(tool.TargetKinds) > 0 {
+				return nil, fmt.Errorf("profile: tool %q requires target %s", tool.Name, tool.TargetDescription())
+			}
+			return nil, fmt.Errorf("profile: tool %q requires target %q", tool.Name, tool.TargetKind)
+		}
+		if tool.RequiresActive && (r.cfg.Scope == nil || !r.cfg.Scope.Active) {
+			return nil, fmt.Errorf("profile: tool %q requires scope active: true", tool.Name)
+		}
+		if tool.RequiresExecute && (r.cfg.Scope == nil || !r.cfg.Scope.Execute) {
+			return nil, fmt.Errorf("profile: tool %q requires scope execute: true", tool.Name)
+		}
+		if tool.RequiresHTTPS {
+			u, perr := url.Parse(r.cfg.Target.Origin)
+			if perr != nil || u.Scheme != "https" {
+				return nil, fmt.Errorf("profile: tool %q requires an https target", tool.Name)
+			}
+		}
+		selectedTools[tool.Name] = tool
+		toolOrder = append(toolOrder, tool)
+	}
+
 	cl := &closure{autoAdded: map[string]bool{}}
 	needCaptures := map[string]bool{}
+	explicitAnalyzers := map[string]bool{}
 
 	for _, name := range r.cfg.Profile.Analyze {
+		if tool, ok := rules.ToolForAnalyzer(name); ok {
+			if _, selected := selectedTools[tool.Name]; !selected {
+				return nil, fmt.Errorf("profile: analyzer %q requires tool %q", name, tool.Name)
+			}
+		}
 		a, ok := byAnalyzer[name]
 		if !ok {
 			return nil, fmt.Errorf("profile: unknown analyzer %q", name)
 		}
+		if explicitAnalyzers[name] {
+			continue
+		}
+		explicitAnalyzers[name] = true
 		cl.analyzers = append(cl.analyzers, a)
+	}
+	for _, tool := range toolOrder {
+		if explicitAnalyzers[tool.Analyzer] {
+			continue
+		}
+		a, ok := byAnalyzer[tool.Analyzer]
+		if !ok {
+			return nil, fmt.Errorf("profile: tool %q analyzer %q is not registered", tool.Name, tool.Analyzer)
+		}
+		explicitAnalyzers[tool.Analyzer] = true
+		cl.analyzers = append(cl.analyzers, a)
+		cl.autoAdded[tool.Analyzer] = true
 	}
 
 	var visit func(name string)

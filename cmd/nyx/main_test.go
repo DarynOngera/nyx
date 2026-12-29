@@ -15,10 +15,14 @@ import (
 	"nyx/internal/digest"
 	"nyx/internal/manifest"
 	"nyx/internal/obs"
+	"nyx/internal/toolrun"
 	"nyx/internal/worker"
 )
 
 func TestMain(m *testing.M) {
+	if handled, code := toolrun.MaybeHelper(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "__worker" {
 		os.Exit(worker.Main(os.Args[2:]))
 	}

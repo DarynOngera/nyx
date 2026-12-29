@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -25,6 +26,7 @@ type Limits struct {
 type Profile struct {
 	TargetKind target.Kind `yaml:"target"`
 	Analyze    []string    `yaml:"analyze"`
+	Tools      []string    `yaml:"tools,omitempty"`
 	Limits     Limits      `yaml:"limits"`
 }
 
@@ -51,6 +53,21 @@ func (p *Profile) validate() error {
 	}
 	if len(p.Analyze) == 0 {
 		return errors.New("profile: analyze is empty")
+	}
+	seenTools := map[string]bool{}
+	for _, name := range p.Tools {
+		if name == "" || strings.ContainsAny(name, " \t\r\n") {
+			return fmt.Errorf("profile: invalid tool name %q", name)
+		}
+		for _, r := range name {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("profile: invalid tool name %q", name)
+			}
+		}
+		if seenTools[name] {
+			return fmt.Errorf("profile: duplicate tool %q", name)
+		}
+		seenTools[name] = true
 	}
 	if p.Limits.RatePerMinute <= 0 {
 		p.Limits.RatePerMinute = 30
