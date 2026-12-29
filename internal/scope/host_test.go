@@ -62,3 +62,12 @@ authorization_reference: t
 		t.Fatal("scope accepted a trailing YAML document")
 	}
 }
+
+func FuzzDecodeStrict(f *testing.F) {
+	f.Add([]byte("assessment_id: t\nauthorization_reference: t\ndata_policy: local-only\n"))
+	f.Add([]byte("assessment_id: [\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var s Scope
+		_ = decodeStrict(data, &s)
+	})
+}

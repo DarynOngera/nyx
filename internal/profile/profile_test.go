@@ -36,3 +36,12 @@ analyze: [cookies]
 		t.Fatal("profile accepted a trailing YAML document")
 	}
 }
+
+func FuzzDecodeStrict(f *testing.F) {
+	f.Add([]byte("target: web\nanalyze: [headers]\nlimits:\n  rate_per_minute: 30\n"))
+	f.Add([]byte("target: web\nanalyze: [\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var p Profile
+		_ = decodeStrict(data, &p)
+	})
+}

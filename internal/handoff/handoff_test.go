@@ -164,3 +164,12 @@ handoffs: {}
 		t.Fatal("handoff config accepted a trailing YAML document")
 	}
 }
+
+func FuzzDecodeStrict(f *testing.F) {
+	f.Add([]byte("handoffs:\n  x:\n    argv: [true]\n    models: local\n"))
+	f.Add([]byte("handoffs: [\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var c Config
+		_ = decodeStrict(data, &c)
+	})
+}
