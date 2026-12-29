@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/url"
@@ -123,7 +124,7 @@ func cmdRun(args []string) int {
 	fmt.Printf("run %s: %s\n", *outDir, m.Status)
 
 	if *handoffName != "" {
-		if herr := runHandoff(*handoffName, *outDir, s.DataPolicy == scope.LocalOnly); herr != nil {
+		if herr := runHandoff(*handoffName, *outDir); herr != nil {
 			fmt.Fprintln(os.Stderr, "handoff:", herr)
 		}
 	}
@@ -135,14 +136,15 @@ func cmdDigest(args []string) int {
 	profilePath := fs.String("profile", "", "optional profile YAML; supplies digest_max_bytes/max_parts defaults")
 	maxBytes := fs.Int("max-bytes", 0, "max bytes per part (overrides profile)")
 	maxParts := fs.Int("max-parts", 0, "max number of parts (overrides profile)")
-	if err := fs.Parse(args); err != nil {
+	flagArgs, positional := splitDigestArgs(args)
+	if err := fs.Parse(flagArgs); err != nil {
 		return 1
 	}
-	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "digest: RUN_DIR required")
+	if fs.NArg() != 0 || len(positional) != 1 {
+		fmt.Fprintln(os.Stderr, "digest: exactly one RUN_DIR required")
 		return 1
 	}
-	runDir := fs.Arg(0)
+	runDir := positional[0]
 
 	r, err := loadRun(runDir)
 	if err != nil {
@@ -193,6 +195,33 @@ func cmdDigest(args []string) int {
 	return 0
 }
 
+func splitDigestArgs(args []string) (flagArgs, positional []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			positional = append(positional, a)
+			continue
+		}
+		flagArgs = append(flagArgs, a)
+		name := strings.TrimLeft(a, "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		switch name {
+		case "baseline", "profile", "max-bytes", "max-parts":
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		}
+	}
+	return flagArgs, positional
+}
+
 func cmdDiff(args []string) int {
 	if len(args) < 2 {
 		fmt.Fprintln(os.Stderr, "diff: RUN_A RUN_B required")
@@ -217,22 +246,34 @@ func cmdDiff(args []string) int {
 	return 0
 }
 
+func escapeControl(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			fmt.Fprintf(&b, "\\x%02x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func printDiff(res *diff.Result) {
 	fmt.Printf("added:   %d\n", len(res.Added))
 	for _, o := range res.Added {
-		fmt.Printf("  + %s %s [%s] %s\n", o.ID, o.Rule, o.Identity, o.Subject)
+		fmt.Printf("  + %s %s [%s] %s\n", escapeControl(o.ID), escapeControl(o.Rule), escapeControl(o.Identity), escapeControl(o.Subject))
 	}
 	fmt.Printf("removed: %d\n", len(res.Removed))
 	for _, o := range res.Removed {
-		fmt.Printf("  - %s %s [%s] %s\n", o.ID, o.Rule, o.Identity, o.Subject)
+		fmt.Printf("  - %s %s [%s] %s\n", escapeControl(o.ID), escapeControl(o.Rule), escapeControl(o.Identity), escapeControl(o.Subject))
 	}
 	fmt.Printf("changed: %d\n", len(res.Changed))
 	for _, c := range res.Changed {
-		fmt.Printf("  ~ %s %s [%s] %s\n", c.ID, c.New.Rule, c.New.Identity, c.New.Subject)
+		fmt.Printf("  ~ %s %s [%s] %s\n", escapeControl(c.ID), escapeControl(c.New.Rule), escapeControl(c.New.Identity), escapeControl(c.New.Subject))
 	}
 	fmt.Printf("unknown: %d\n", len(res.Unknown))
 	for _, id := range res.Unknown {
-		fmt.Printf("  ? %s\n", id)
+		fmt.Printf("  ? %s\n", escapeControl(id))
 	}
 }
 
@@ -242,16 +283,14 @@ func cmdHandoff(args []string) int {
 		return 1
 	}
 	name, runDir := args[0], args[1]
-	// Standalone handoff cannot read the scope; default conservative.
-	localOnly := os.Getenv("NYX_ALLOW_CLOUD") != "1"
-	if err := runHandoff(name, runDir, localOnly); err != nil {
+	if err := runHandoff(name, runDir); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0
 }
 
-func runHandoff(name, runDir string, localOnly bool) error {
+func runHandoff(name, runDir string) error {
 	cfg, err := handoff.LoadConfig()
 	if err != nil {
 		return err
@@ -259,6 +298,14 @@ func runHandoff(name, runDir string, localOnly bool) error {
 	entry, ok := cfg.Handoffs[name]
 	if !ok {
 		return fmt.Errorf("unknown handoff %q", name)
+	}
+	m, err := loadManifest(runDir)
+	if err != nil {
+		return err
+	}
+	localOnly, err := manifestLocalOnly(m)
+	if err != nil {
+		return err
 	}
 	parts, err := findDigestParts(runDir)
 	if err != nil {
@@ -268,6 +315,17 @@ func runHandoff(name, runDir string, localOnly bool) error {
 		return fmt.Errorf("no digest parts in %s", runDir)
 	}
 	return entry.Run(parts, localOnly)
+}
+
+func manifestLocalOnly(m *manifest.Manifest) (bool, error) {
+	switch scope.DataPolicy(m.DataPolicy) {
+	case scope.LocalOnly:
+		return true, nil
+	case scope.CloudAllowed:
+		return false, nil
+	default:
+		return false, fmt.Errorf("manifest data_policy %q is missing or unknown; refusing handoff", m.DataPolicy)
+	}
 }
 
 func findDigestParts(runDir string) ([]string, error) {
@@ -290,15 +348,7 @@ func findDigestParts(runDir string) ([]string, error) {
 }
 
 func loadRun(dir string) (*diff.Run, error) {
-	m, err := loadManifest(dir)
-	if err != nil {
-		return nil, err
-	}
-	oo, err := loadObservations(dir)
-	if err != nil {
-		return nil, err
-	}
-	return &diff.Run{Dir: dir, Manifest: m, Observations: oo}, nil
+	return diff.Load(dir)
 }
 
 func loadManifest(dir string) (*manifest.Manifest, error) {
@@ -306,9 +356,13 @@ func loadManifest(dir string) (*manifest.Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var m manifest.Manifest
-	if err := json.NewDecoder(f).Decode(&m); err != nil {
+	derr := json.NewDecoder(f).Decode(&m)
+	cerr := f.Close()
+	if derr != nil || cerr != nil {
+		return nil, errors.Join(derr, cerr)
+	}
+	if err := manifest.ValidateSchema(m.Schema); err != nil {
 		return nil, err
 	}
 	return &m, nil
@@ -319,18 +373,23 @@ func loadObservations(dir string) ([]obs.Observation, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var out []obs.Observation
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
 		var o obs.Observation
 		if err := json.Unmarshal(sc.Bytes(), &o); err != nil {
-			return nil, err
+			cerr := f.Close()
+			return nil, errors.Join(err, cerr)
 		}
 		out = append(out, o)
 	}
-	return out, sc.Err()
+	serr := sc.Err()
+	cerr := f.Close()
+	if serr != nil || cerr != nil {
+		return nil, errors.Join(serr, cerr)
+	}
+	return out, nil
 }
 
 func buildTarget(kind target.Kind, raw, name string) (target.Target, error) {

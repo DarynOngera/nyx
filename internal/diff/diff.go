@@ -3,20 +3,25 @@ package diff
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"nyx/internal/capture"
 	"nyx/internal/manifest"
 	"nyx/internal/obs"
+	"nyx/internal/rules"
 )
 
 type Run struct {
 	Dir          string
 	Manifest     *manifest.Manifest
 	Observations []obs.Observation
+	Captures     map[string]*capture.Record
 }
 
 type Change struct {
@@ -41,25 +46,59 @@ func Load(dir string) (*Run, error) {
 	if err := json.Unmarshal(mb, &m); err != nil {
 		return nil, err
 	}
+	if err := manifest.ValidateSchema(m.Schema); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(filepath.Join(dir, "observations.jsonl"))
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var oo []obs.Observation
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	for sc.Scan() {
 		var o obs.Observation
 		if err := json.Unmarshal(sc.Bytes(), &o); err != nil {
-			return nil, err
+			cerr := f.Close()
+			return nil, errors.Join(err, cerr)
 		}
 		oo = append(oo, o)
 	}
-	if err := sc.Err(); err != nil {
+	serr := sc.Err()
+	cerr := f.Close()
+	if serr != nil || cerr != nil {
+		return nil, errors.Join(serr, cerr)
+	}
+	captures, err := loadCaptures(dir)
+	if err != nil {
 		return nil, err
 	}
-	return &Run{Dir: dir, Manifest: &m, Observations: oo}, nil
+	return &Run{Dir: dir, Manifest: &m, Observations: oo, Captures: captures}, nil
+}
+
+func loadCaptures(dir string) (map[string]*capture.Record, error) {
+	f, err := os.Open(filepath.Join(dir, "captures.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	records := map[string]*capture.Record{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		var r capture.Record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			cerr := f.Close()
+			return nil, errors.Join(err, cerr)
+		}
+		rec := r
+		records[r.Stage] = &rec
+	}
+	serr := sc.Err()
+	cerr := f.Close()
+	if serr != nil || cerr != nil {
+		return nil, errors.Join(serr, cerr)
+	}
+	return records, nil
 }
 
 func Compare(a, b *Run) (*Result, error) {
@@ -82,12 +121,13 @@ func Compare(a, b *Run) (*Result, error) {
 	}
 
 	res := &Result{}
+	bRequests := requestedPairs(b.Captures)
 
 	for id, o := range bByID {
 		if _, ok := aByID[id]; ok {
 			continue
 		}
-		stage := ruleToAnalyzer(o.Rule)
+		stage := rules.AnalyzerForRule(o.Rule)
 		if aStatus[stage] == manifest.Complete {
 			res.Added = append(res.Added, o)
 		} else {
@@ -98,8 +138,8 @@ func Compare(a, b *Run) (*Result, error) {
 		if _, ok := bByID[id]; ok {
 			continue
 		}
-		stage := ruleToAnalyzer(o.Rule)
-		if bStatus[stage] == manifest.Complete {
+		stage := rules.AnalyzerForRule(o.Rule)
+		if bStatus[stage] == manifest.Complete && newerRequested(o, b.Captures, bRequests) {
 			res.Removed = append(res.Removed, o)
 		} else {
 			res.Unknown = append(res.Unknown, id)
@@ -140,18 +180,47 @@ func stageStatuses(m *manifest.Manifest) map[string]manifest.Status {
 	return out
 }
 
-func ruleToAnalyzer(rule string) string {
-	switch {
-	case strings.HasPrefix(rule, "web.header."):
-		return "headers"
-	case strings.HasPrefix(rule, "web.cookie."):
-		return "cookies"
-	case strings.HasPrefix(rule, "web.redirect."):
-		return "redirects"
-	case strings.HasPrefix(rule, "binary."):
-		return "identify"
+type requestPair struct {
+	subject  string
+	identity string
+}
+
+func requestedPairs(captures map[string]*capture.Record) map[requestPair]bool {
+	out := map[requestPair]bool{}
+	rec := captures["http"]
+	if rec == nil || rec.Meta == nil {
+		return out
 	}
-	return rule
+	hops, ok := rec.Meta["hops"].([]any)
+	if !ok {
+		return out
+	}
+	for _, h := range hops {
+		m, ok := h.(map[string]any)
+		if !ok {
+			continue
+		}
+		subject := "/"
+		if rawURL, ok := m["url"].(string); ok {
+			if parsed, err := url.Parse(rawURL); err == nil && parsed.RequestURI() != "" {
+				subject = parsed.RequestURI()
+			}
+		}
+		identity, _ := m["identity"].(string)
+		if identity == "" {
+			identity = "anonymous"
+		}
+		out[requestPair{subject: subject, identity: identity}] = true
+	}
+	return out
+}
+
+func newerRequested(o obs.Observation, captures map[string]*capture.Record, requests map[requestPair]bool) bool {
+	if captures["http"] == nil {
+		// Non-web stages have no request records; a complete stage covers them.
+		return true
+	}
+	return requests[requestPair{subject: o.Subject, identity: o.Identity}]
 }
 
 func equalJSON(a, b any) bool {

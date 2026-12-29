@@ -2,12 +2,15 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,7 +44,22 @@ type Runner struct{ cfg Config }
 func New(c Config) *Runner { return &Runner{cfg: c} }
 
 func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
+	if r.cfg.Target.Kind == target.KindWeb {
+		u, err := url.Parse(r.cfg.Target.Origin)
+		if err != nil || u.Hostname() == "" {
+			return nil, 3, fmt.Errorf("target: invalid web origin %q", r.cfg.Target.Origin)
+		}
+		if err := r.cfg.Scope.TargetHostAllowed(u.Hostname()); err != nil {
+			return nil, 3, err
+		}
+	}
 	if err := os.MkdirAll(r.cfg.RunDir, 0o700); err != nil {
+		return nil, 1, err
+	}
+	if err := os.Chmod(r.cfg.RunDir, 0o700); err != nil {
 		return nil, 1, err
 	}
 	store := artifact.New(r.cfg.RunDir)
@@ -65,6 +83,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	var targetIdentity string
 
 	for _, c := range cl.capturers {
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
 		rec, cerr := c.Capture(ctx, capture.Input{
 			Target:        r.cfg.Target,
 			Scope:         r.cfg.Scope,
@@ -73,7 +94,12 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 			Records:       records,
 			Identities:    identities,
 			RatePerMinute: r.cfg.Profile.Limits.RatePerMinute,
+			Concurrency:   r.cfg.Profile.Limits.Concurrency,
+			Timeout:       r.cfg.Profile.Limits.Timeout,
 		})
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
 		if cerr != nil {
 			captureResults[c.Name()] = manifest.StageResult{
 				Stage: c.Name(), Kind: manifest.KindCapture,
@@ -107,6 +133,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		targetIdentity = r.cfg.Target.Origin
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
 	if err := writeCaptures(r.cfg.RunDir, records); err != nil {
 		return nil, 1, err
 	}
@@ -116,12 +145,21 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	var allObs []obs.Observation
 
 	for _, a := range cl.analyzers {
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
 		depOK, depReason := true, ""
+		depPartial := false
 		for _, dep := range a.Needs() {
-			if res, ok := captureResults[dep]; !ok || res.Status != manifest.Complete {
+			res, ok := captureResults[dep]
+			if !ok || res.Status == manifest.Failed || res.Status == manifest.Skipped {
 				depOK = false
-				depReason = fmt.Sprintf("dependency %s not complete", dep)
+				depReason = fmt.Sprintf("dependency %s not usable (%s)", dep, res.Status)
 				break
+			}
+			if res.Status == manifest.Partial {
+				depPartial = true
+				depReason = fmt.Sprintf("dependency %s partial", dep)
 			}
 		}
 		if !depOK {
@@ -135,13 +173,29 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		}
 
 		workerObs, status, reason := r.runAnalyzer(ctx, a.Name())
+		if err := ctx.Err(); err != nil {
+			return nil, 1, err
+		}
+		if status != manifest.Failed {
+			merged, merr := mergeObservations(workerObs)
+			if merr != nil {
+				status, reason, workerObs = manifest.Failed, merr.Error(), nil
+			} else {
+				workerObs = merged
+			}
+		}
+		if status == manifest.Complete && depPartial {
+			status, reason = manifest.Partial, depReason
+		}
 		analyzeResults[a.Name()] = manifest.StageResult{
 			Stage: a.Name(), Kind: manifest.KindAnalyzer,
 			Status: status, Reason: reason,
 			Determinism:    manifest.Determinism(a.Determinism()),
 			RuleSetVersion: a.RuleSetVersion(),
 		}
-		allObs = append(allObs, workerObs...)
+		if status != manifest.Failed {
+			allObs = append(allObs, workerObs...)
+		}
 	}
 
 	// Mask identity secrets in observation values only (D-05).
@@ -161,7 +215,10 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	}
 
 	obs.Sort(allObs)
-	allObs = dedupeObservations(allObs)
+	allObs, err = dedupeObservations(allObs)
+	if err != nil {
+		return nil, 1, err
+	}
 	if maxObs := r.cfg.Profile.Limits.MaxObservations; maxObs > 0 && len(allObs) > maxObs {
 		allObs = allObs[:maxObs]
 		for k, v := range analyzeResults {
@@ -173,6 +230,9 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
 	if err := writeObservations(r.cfg.RunDir, allObs); err != nil {
 		return nil, 1, err
 	}
@@ -188,6 +248,7 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		},
 		ScopeHash:  r.cfg.Scope.Hash(),
 		ConfigHash: r.configHash(),
+		DataPolicy: string(r.cfg.Scope.DataPolicy),
 		CreatedAt:  time.Now().UTC(),
 	}
 	for _, res := range captureResults {
@@ -204,16 +265,27 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 	})
 	m.Status = m.OverallStatus()
 
-	if err := manifest.WriteAtomic(r.cfg.RunDir, m); err != nil {
+	// --- digest (derived, before the manifest) ---
+	parts, err := digest.Build(m, allObs, digest.Options{
+		MaxBytes: r.cfg.Profile.Limits.DigestMaxBytes,
+		MaxParts: r.cfg.Profile.Limits.DigestMaxParts,
+	})
+	if err != nil {
+		return nil, 1, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
+	if err := digest.WriteParts(r.cfg.RunDir, parts); err != nil {
 		return nil, 1, err
 	}
 
-	// --- digest (derived, after manifest) ---
-	if parts, derr := digest.Build(m, allObs, digest.Options{
-		MaxBytes: r.cfg.Profile.Limits.DigestMaxBytes,
-		MaxParts: r.cfg.Profile.Limits.DigestMaxParts,
-	}); derr == nil {
-		_ = digest.WriteParts(r.cfg.RunDir, parts)
+	// Manifest is written last; an interrupted run leaves no manifest.
+	if err := ctx.Err(); err != nil {
+		return nil, 1, err
+	}
+	if err := manifest.WriteAtomic(r.cfg.RunDir, m); err != nil {
+		return nil, 1, err
 	}
 
 	code := 0
@@ -381,36 +453,70 @@ func writeCaptures(dir string, records map[string]*capture.Record) error {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-
-	f, err := os.Create(filepath.Join(dir, "captures.jsonl"))
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetEscapeHTML(false)
-	for _, n := range names {
-		if err := enc.Encode(records[n]); err != nil {
-			return err
+	return writeAtomicFile(dir, "captures.jsonl", func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		for _, n := range names {
+			if err := enc.Encode(records[n]); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func writeObservations(dir string, oo []obs.Observation) error {
-	f, err := os.Create(filepath.Join(dir, "observations.jsonl"))
+	return writeAtomicFile(dir, "observations.jsonl", func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		for _, o := range oo {
+			if err := enc.Encode(o); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func writeAtomicFile(dir, name string, write func(io.Writer) error) error {
+	f, err := os.CreateTemp(dir, "."+name+".*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetEscapeHTML(false)
-	for _, o := range oo {
-		if err := enc.Encode(o); err != nil {
-			return err
-		}
+	tmp := f.Name()
+	cleanup := func(cause error) error {
+		cerr := f.Close()
+		rerr := os.Remove(tmp)
+		return errors.Join(cause, cerr, rerr)
 	}
-	return nil
+	if err := f.Chmod(0o600); err != nil {
+		return cleanup(err)
+	}
+	if err := write(f); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	serr := d.Sync()
+	cerr := d.Close()
+	return errors.Join(serr, cerr)
 }
 
 func resolveIdentities(s *scope.Scope) ([]capture.ResolvedIdentity, error) {
@@ -461,14 +567,60 @@ func maskValue(v any, secrets []string) any {
 	}
 }
 
-func dedupeObservations(oo []obs.Observation) []obs.Observation {
+func observationValueEqual(a, b any) (bool, error) {
+	ab, err := json.Marshal(a)
+	if err != nil {
+		return false, err
+	}
+	bb, err := json.Marshal(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(ab, bb), nil
+}
+
+// mergeObservations combines observations with the same ID only when their
+// values are identical. Differing values are a conflict, not a duplicate.
+func mergeObservations(oo []obs.Observation) ([]obs.Observation, error) {
+	seen := make(map[string]int, len(oo))
+	out := make([]obs.Observation, 0, len(oo))
+	for _, o := range oo {
+		idx, ok := seen[o.ID]
+		if !ok {
+			seen[o.ID] = len(out)
+			out = append(out, o)
+			continue
+		}
+		eq, err := observationValueEqual(out[idx].Value, o.Value)
+		if err != nil {
+			return nil, fmt.Errorf("observation %s: %w", o.ID, err)
+		}
+		if !eq {
+			return nil, fmt.Errorf("conflicting observations for ID %s", o.ID)
+		}
+		out[idx].Evidence = append(out[idx].Evidence, o.Evidence...)
+	}
+	for i := range out {
+		out[i].Evidence = sortAndDedupeEvidence(out[i].Evidence)
+	}
+	return out, nil
+}
+
+func dedupeObservations(oo []obs.Observation) ([]obs.Observation, error) {
 	if len(oo) < 2 {
-		return oo
+		return oo, nil
 	}
 	out := make([]obs.Observation, 0, len(oo))
 	for _, o := range oo {
 		if len(out) > 0 && out[len(out)-1].ID == o.ID {
 			last := &out[len(out)-1]
+			eq, err := observationValueEqual(last.Value, o.Value)
+			if err != nil {
+				return nil, fmt.Errorf("observation %s: %w", o.ID, err)
+			}
+			if !eq {
+				return nil, fmt.Errorf("conflicting observations for ID %s", o.ID)
+			}
 			last.Evidence = append(last.Evidence, o.Evidence...)
 			continue
 		}
@@ -477,7 +629,7 @@ func dedupeObservations(oo []obs.Observation) []obs.Observation {
 	for i := range out {
 		out[i].Evidence = sortAndDedupeEvidence(out[i].Evidence)
 	}
-	return out
+	return out, nil
 }
 
 func sortAndDedupeEvidence(ev []obs.Evidence) []obs.Evidence {

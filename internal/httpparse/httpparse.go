@@ -6,6 +6,7 @@ package httpparse
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 )
@@ -33,14 +34,17 @@ func ParseResponse(raw []byte) (*Response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("httpparse: %w", err)
 	}
-	defer resp.Body.Close()
-
 	body := make([]byte, 0)
 	if resp.Body != nil {
 		buf := new(bytes.Buffer)
-		if _, err := buf.ReadFrom(resp.Body); err == nil {
-			body = buf.Bytes()
+		if _, err := buf.ReadFrom(resp.Body); err != nil {
+			cerr := resp.Body.Close()
+			return nil, fmt.Errorf("httpparse: body: %w", errors.Join(err, cerr))
 		}
+		if err := resp.Body.Close(); err != nil {
+			return nil, fmt.Errorf("httpparse: close body: %w", err)
+		}
+		body = buf.Bytes()
 	}
 
 	var cookies []Cookie
@@ -75,8 +79,10 @@ func ParseResponse(raw []byte) (*Response, error) {
 
 func sameSiteName(s http.SameSite) string {
 	switch s {
-	case http.SameSiteDefaultMode:
+	case 0:
 		return "unset"
+	case http.SameSiteDefaultMode:
+		return "unknown"
 	case http.SameSiteLaxMode:
 		return "lax"
 	case http.SameSiteStrictMode:

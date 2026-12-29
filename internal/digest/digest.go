@@ -2,17 +2,19 @@ package digest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"nyx/internal/manifest"
 	"nyx/internal/obs"
 	"nyx/internal/rules"
 )
 
-const Schema = "1.0"
+const Schema = "2.0"
 
 type Options struct {
 	MaxBytes int
@@ -21,12 +23,13 @@ type Options struct {
 }
 
 type Item struct {
-	ID      string `json:"id"`
-	Rule    string `json:"rule"`
-	As      string `json:"as"`
-	Subject string `json:"subject"`
-	Value   any    `json:"value,omitempty"`
-	Count   int    `json:"count,omitempty"`
+	ID      string         `json:"id"`
+	Rule    string         `json:"rule"`
+	As      string         `json:"as"`
+	Subject string         `json:"subject"`
+	Key     map[string]any `json:"key,omitempty"`
+	Value   any            `json:"value,omitempty"`
+	Count   int            `json:"count,omitempty"`
 }
 
 type NotComplete struct {
@@ -74,25 +77,28 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 
 	shortLen := shortestPrefix(sorted)
 
-	// Group consecutive items with same (rule, identity, subject).
+	// Group consecutive items with equal rule, identity, subject, key and value.
 	type grp struct {
 		rule, identity, subject string
 		first                   obs.Observation
 		count                   int
 	}
 	var groups []grp
-	for _, o := range sorted {
-		if len(groups) > 0 {
-			last := &groups[len(groups)-1]
-			if last.rule == o.Rule && last.identity == o.Identity && last.subject == o.Subject {
-				last.count++
-				continue
-			}
+	var lastGroupKey string
+	for i, o := range sorted {
+		gk, err := groupingKey(o)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 && gk == lastGroupKey {
+			groups[len(groups)-1].count++
+			continue
 		}
 		groups = append(groups, grp{
 			rule: o.Rule, identity: o.Identity, subject: o.Subject,
 			first: o, count: 1,
 		})
+		lastGroupKey = gk
 	}
 
 	items := make([]Item, len(groups))
@@ -102,6 +108,7 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 			Rule:    g.rule,
 			As:      g.identity,
 			Subject: g.subject,
+			Key:     g.first.Key,
 			Value:   g.first.Value,
 		}
 		if g.count > 1 {
@@ -114,17 +121,29 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 	if m.Status != manifest.Complete {
 		runStatus = "incomplete"
 	}
-
-	total := len(items)
-	if total == 0 {
-		return []Digest{{
+	base := func(items []Item, omitted int) Digest {
+		if items == nil {
+			items = []Item{}
+		}
+		return Digest{
 			Schema:      Schema,
 			Target:      m.Target.Name,
 			Run:         runStatus,
 			NotComplete: notComplete,
-			Items:       []Item{},
-			Omitted:     0,
-		}}, nil
+			Items:       items,
+			Omitted:     omitted,
+		}
+	}
+
+	// The mandatory envelope must fit on its own, even with no entries.
+	empty := base(nil, 0)
+	if err := checkBudget(empty, opts.MaxBytes); err != nil {
+		return nil, err
+	}
+
+	total := len(items)
+	if total == 0 {
+		return []Digest{empty}, nil
 	}
 
 	var parts []Digest
@@ -132,43 +151,52 @@ func Build(m *manifest.Manifest, oo []obs.Observation, opts Options) ([]Digest, 
 	for consumed < total && len(parts) < opts.MaxParts {
 		partItems := []Item{}
 		for i := consumed; i < total; i++ {
-			cand := Digest{
-				Schema:      Schema,
-				Target:      m.Target.Name,
-				Run:         runStatus,
-				NotComplete: notComplete,
-				Items:       append(append([]Item{}, partItems...), items[i]),
-				Omitted:     total - (i + 1),
-			}
-			b, _ := json.Marshal(cand)
-			if len(b) <= opts.MaxBytes {
-				partItems = append(partItems, items[i])
-			} else {
+			candItems := append(append([]Item{}, partItems...), items[i])
+			cand := base(candItems, total-(i+1))
+			if err := checkBudget(cand, opts.MaxBytes); err != nil {
 				break
 			}
+			partItems = candItems
 		}
 		if len(partItems) == 0 {
-			parts = append(parts, Digest{
-				Schema:      Schema,
-				Target:      m.Target.Name,
-				Run:         runStatus,
-				NotComplete: notComplete,
-				Items:       []Item{},
-				Omitted:     total,
-			})
+			emptyPart := base(nil, total-consumed)
+			if err := checkBudget(emptyPart, opts.MaxBytes); err != nil {
+				return nil, err
+			}
+			parts = append(parts, emptyPart)
 			break
 		}
-		parts = append(parts, Digest{
-			Schema:      Schema,
-			Target:      m.Target.Name,
-			Run:         runStatus,
-			NotComplete: notComplete,
-			Items:       partItems,
-			Omitted:     total - (consumed + len(partItems)),
-		})
+		part := base(partItems, total-(consumed+len(partItems)))
+		if err := checkBudget(part, opts.MaxBytes); err != nil {
+			return nil, err
+		}
+		parts = append(parts, part)
 		consumed += len(partItems)
 	}
 	return parts, nil
+}
+
+func groupingKey(o obs.Observation) (string, error) {
+	kb, err := json.Marshal(o.Key)
+	if err != nil {
+		return "", fmt.Errorf("digest: marshal key: %w", err)
+	}
+	vb, err := json.Marshal(o.Value)
+	if err != nil {
+		return "", fmt.Errorf("digest: marshal value: %w", err)
+	}
+	return o.Rule + "\x00" + o.Identity + "\x00" + o.Subject + "\x00" + string(kb) + "\x00" + string(vb), nil
+}
+
+func checkBudget(d Digest, maxBytes int) error {
+	b, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		return fmt.Errorf("digest: marshal: %w", err)
+	}
+	if len(b) > maxBytes {
+		return fmt.Errorf("digest: %d bytes exceeds budget %d", len(b), maxBytes)
+	}
+	return nil
 }
 
 func effectiveInterest(o obs.Observation, baseline map[string]obs.Observation) int {
@@ -196,7 +224,7 @@ func truncID(id string, n int) string {
 }
 
 func shortestPrefix(oo []obs.Observation) int {
-	for n := 12; n <= 64; n++ {
+	for n := len("obs_") + 12; n <= 64; n++ {
 		seen := map[string]struct{}{}
 		coll := false
 		for _, o := range oo {
@@ -219,15 +247,77 @@ func WriteParts(runDir string, parts []Digest) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	wanted := map[string]bool{}
 	for i, p := range parts {
 		b, err := json.MarshalIndent(p, "", "  ")
 		if err != nil {
 			return err
 		}
 		name := fmt.Sprintf("%03d.json", i+1)
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+		wanted[name] = true
+		if err := writeSynced(dir, name, b); err != nil {
 			return err
 		}
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || wanted[name] || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return err
+		}
+	}
+	return syncDir(dir)
+}
+
+func writeSynced(dir, name string, data []byte) error {
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		return closeAndRemove(f, tmp, err)
+	}
+	if err := f.Sync(); err != nil {
+		return closeAndRemove(f, tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		rerr := os.Remove(tmp)
+		return errors.Join(err, rerr)
+	}
 	return nil
+}
+
+func closeAndRemove(f *os.File, name string, orig error) error {
+	cerr := f.Close()
+	rerr := os.Remove(name)
+	return errors.Join(orig, cerr, rerr)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		cerr := d.Close()
+		if cerr != nil {
+			return fmt.Errorf("%w (close: %v)", err, cerr)
+		}
+		return err
+	}
+	return d.Close()
 }

@@ -8,7 +8,7 @@ import (
 	"sort"
 )
 
-const SchemaMajor = 1
+const SchemaMajor = 2
 
 type Evidence struct {
 	Artifact string `json:"artifact"`

@@ -67,16 +67,35 @@ func (a *artifacts) Records() map[string]*capture.Record { return a.records }
 func loadArtifacts(runDir string) (*artifacts, error) {
 	records := map[string]*capture.Record{}
 	f, err := os.Open(filepath.Join(runDir, "captures.jsonl"))
-	if err == nil {
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 1<<20)
-		for sc.Scan() {
-			var r capture.Record
-			if err := json.Unmarshal(sc.Bytes(), &r); err == nil {
-				records[r.Stage] = &r
+	if err != nil {
+		return nil, fmt.Errorf("worker: captures: %w", err)
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	line := 0
+	for sc.Scan() {
+		line++
+		var r capture.Record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			cerr := f.Close()
+			if cerr != nil {
+				return nil, fmt.Errorf("worker: captures line %d: %w (close: %v)", line, err, cerr)
 			}
+			return nil, fmt.Errorf("worker: captures line %d: %w", line, err)
 		}
+		rec := r
+		records[r.Stage] = &rec
+	}
+	scanErr := sc.Err()
+	if scanErr != nil {
+		cerr := f.Close()
+		if cerr != nil {
+			return nil, fmt.Errorf("worker: scan captures: %w (close: %v)", scanErr, cerr)
+		}
+		return nil, fmt.Errorf("worker: scan captures: %w", scanErr)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("worker: close captures: %w", err)
 	}
 	return &artifacts{store: artifact.New(runDir), records: records}, nil
 }
