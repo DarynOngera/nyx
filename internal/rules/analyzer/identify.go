@@ -16,14 +16,15 @@ func (Identify) RuleSetVersion() int              { return 1 }
 func (Identify) Determinism() analyze.Determinism { return analyze.Guaranteed }
 
 func (Identify) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs.Observation) error) error {
-	list, err := in.List()
-	if err != nil {
-		return err
+	rec := in.Records()["ingest"]
+	if rec == nil {
+		return nil
 	}
-	if len(list) != 1 {
-		return fmt.Errorf("identify: expected 1 artifact, got %d", len(list))
+	if len(rec.Artifacts) != 1 {
+		return fmt.Errorf("identify: expected 1 ingest artifact, got %d", len(rec.Artifacts))
 	}
-	data, err := in.Read(list[0])
+	sha := rec.Artifacts[0]
+	data, err := in.Read(sha)
 	if err != nil {
 		return err
 	}
@@ -38,7 +39,7 @@ func (Identify) Analyze(ctx context.Context, in analyze.Artifacts, emit func(obs
 		Subject:     "file",
 		Identity:    "anonymous",
 		Value:       format,
-		Evidence:    []obs.Evidence{{Artifact: "sha256:" + list[0], Locator: "byte:0"}},
+		Evidence:    []obs.Evidence{{Artifact: "sha256:" + sha, Locator: "byte:0"}},
 		Trust:       "target-derived",
 	})
 }

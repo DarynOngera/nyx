@@ -1,8 +1,10 @@
 package capturer
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -195,4 +197,206 @@ func concatenateNotes(notes ...string) string {
 		}
 	}
 	return strings.Join(out, "; ")
+}
+
+// webToolSpec describes one fixed-invocation web tool adapter.
+type webToolSpec struct {
+	Name         string
+	ToolPath     string
+	Binaries     []string
+	PrefixArgs   []string
+	Timeout      time.Duration
+	RequireHTTPS bool
+	Prepare      func(dir, scheme, host string, port int, paths []string) error
+	Args         func(dir, scheme, host string, port int, paths []string) []string
+	OutputFile   string
+	FileLimit    int64
+	StdoutLimit  int64
+	Validate     func([]byte) error
+}
+
+// runWebTool validates web gating, runs the tool inside the containment helper
+// and stores its bounded machine output as one artifact. The caller supplies a
+// deterministic argument builder and an optional output validator.
+func runWebTool(ctx context.Context, in capture.Input, spec webToolSpec) (*capture.Record, error) {
+	scheme, host, port, err := toolWebOrigin(in, spec.Name, spec.RequireHTTPS)
+	if err != nil {
+		return nil, err
+	}
+	if in.Policy == nil {
+		return nil, fmt.Errorf("%s: no network policy", spec.Name)
+	}
+	binaries := spec.Binaries
+	if len(binaries) == 0 {
+		binaries = []string{spec.Name}
+	}
+	tool, err := resolveToolPath(spec.ToolPath, binaries[0], binaries[1:]...)
+	if err != nil {
+		return nil, err
+	}
+	paths := toolRequestPaths(in)
+	return withToolWorkDir(spec.Name, func(dir string) (*capture.Record, error) {
+		if spec.Prepare != nil {
+			if err := spec.Prepare(dir, scheme, host, port, paths); err != nil {
+				return nil, fmt.Errorf("%s: prepare: %w", spec.Name, err)
+			}
+		}
+		args := append([]string{}, spec.PrefixArgs...)
+		if spec.Args != nil {
+			args = append(args, spec.Args(dir, scheme, host, port, paths)...)
+		}
+		res, err := toolrun.Run(ctx, toolrun.Spec{
+			ToolPath:      tool,
+			Args:          args,
+			Env:           toolrun.EnvFor(dir),
+			WorkDir:       dir,
+			TargetHost:    host,
+			TargetPort:    port,
+			Timeout:       toolTimeout(spec.Timeout, maxToolTimeout),
+			RatePerMinute: in.RatePerMinute,
+			Policy:        in.Policy,
+			StdoutLimit:   int64OrDefault(spec.StdoutLimit, maxToolOutputBytes),
+			StderrLimit:   maxToolStderrBytes,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", spec.Name, err)
+		}
+		return finishToolCapture(in, spec.Name, dir, spec.OutputFile, spec.FileLimit, spec.Validate, res)
+	})
+}
+
+// localToolSpec describes one fixed-invocation local-file tool adapter.
+type localToolSpec struct {
+	Name           string
+	ToolPath       string
+	Binaries       []string
+	PrefixArgs     []string
+	Timeout        time.Duration
+	RequireExecute bool
+	Prepare        func(dir, targetPath string) error
+	Args           func(dir, targetPath string) []string
+	OutputFile     string
+	FileLimit      int64
+	StdoutLimit    int64
+	Validate       func([]byte) error
+}
+
+// runLocalTool runs a local binary/source tool in the containment helper. Local
+// tools never receive target-derived arguments other than the resolved input
+// path; output file names and helper-written files are fixed.
+func runLocalTool(ctx context.Context, in capture.Input, spec localToolSpec) (*capture.Record, error) {
+	if in.Target.Path == "" {
+		return nil, fmt.Errorf("%s: target path empty", spec.Name)
+	}
+	if spec.RequireExecute && (in.Scope == nil || !in.Scope.Execute) {
+		return nil, fmt.Errorf("%s: requires scope execute: true", spec.Name)
+	}
+	abs, err := filepath.Abs(in.Target.Path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: target path: %w", spec.Name, err)
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return nil, fmt.Errorf("%s: target path: %w", spec.Name, err)
+	}
+	binaries := spec.Binaries
+	if len(binaries) == 0 {
+		binaries = []string{spec.Name}
+	}
+	tool, err := resolveToolPath(spec.ToolPath, binaries[0], binaries[1:]...)
+	if err != nil {
+		return nil, err
+	}
+	return withToolWorkDir(spec.Name, func(dir string) (*capture.Record, error) {
+		if spec.Prepare != nil {
+			if err := spec.Prepare(dir, abs); err != nil {
+				return nil, fmt.Errorf("%s: prepare: %w", spec.Name, err)
+			}
+		}
+		args := append([]string{}, spec.PrefixArgs...)
+		if spec.Args != nil {
+			args = append(args, spec.Args(dir, abs)...)
+		}
+		res, err := toolrun.Run(ctx, toolrun.Spec{
+			ToolPath:      tool,
+			Args:          args,
+			Env:           toolrun.EnvFor(dir),
+			WorkDir:       dir,
+			Timeout:       toolTimeout(spec.Timeout, maxToolTimeout),
+			RatePerMinute: 0,
+			Policy:        in.Policy,
+			StdoutLimit:   int64OrDefault(spec.StdoutLimit, maxToolOutputBytes),
+			StderrLimit:   maxToolStderrBytes,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", spec.Name, err)
+		}
+		return finishToolCapture(in, spec.Name, dir, spec.OutputFile, spec.FileLimit, spec.Validate, res)
+	})
+}
+
+func finishToolCapture(in capture.Input, name, dir, outputFile string, fileLimit int64, validate func([]byte) error, res toolrun.Result) (*capture.Record, error) {
+	data := res.Stdout
+	if outputFile != "" {
+		limit := fileLimit
+		if limit <= 0 {
+			limit = maxToolOutputBytes
+		}
+		var rerr error
+		data, rerr = readBoundedRegular(filepath.Join(dir, outputFile), limit)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return &capture.Record{Stage: name, Status: "failed", Notes: toolFailureNote(name, res)}, nil
+			}
+			return nil, fmt.Errorf("%s: output file: %w", name, rerr)
+		}
+	}
+	rec := &capture.Record{Stage: name}
+	if len(data) == 0 {
+		rec.Status = "failed"
+		rec.Notes = concatenateNotes(toolFailureNote(name, res), "tool produced no output")
+		return rec, nil
+	}
+	sha, werr := in.Store.Write(data)
+	if werr != nil {
+		return nil, fmt.Errorf("%s: store output: %w", name, werr)
+	}
+	rec.Artifacts = []string{sha}
+	if validate != nil {
+		if verr := validate(data); verr != nil {
+			rec.Status = "failed"
+			rec.Notes = "invalid tool output: " + sanitizeToolNote(verr.Error(), 256)
+			return rec, nil
+		}
+	}
+	if res.TimedOut {
+		rec.Status = "partial"
+		rec.Notes = "tool timed out"
+	} else if res.ExitCode != 0 {
+		rec.Status = "partial"
+		rec.Notes = fmt.Sprintf("tool exited with code %d", res.ExitCode)
+	}
+	return rec, nil
+}
+
+func int64OrDefault(v, fallback int64) int64 {
+	if v > 0 {
+		return v
+	}
+	return fallback
+}
+
+func safeToolURLs(scheme, host string, port int, paths []string) string {
+	hostport := host
+	if (scheme == "http" && port != 80) || (scheme == "https" && port != 443) {
+		hostport = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	var b strings.Builder
+	for _, p := range paths {
+		b.WriteString(scheme)
+		b.WriteString("://")
+		b.WriteString(hostport)
+		b.WriteString(p)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }

@@ -86,6 +86,29 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, 1, err
 		}
+		depOK, depReason := true, ""
+		depPartial := false
+		for _, dep := range c.Needs() {
+			res, ok := captureResults[dep]
+			if !ok || res.Status == manifest.Failed || res.Status == manifest.Skipped {
+				depOK = false
+				depReason = fmt.Sprintf("dependency %s not usable (%s)", dep, res.Status)
+				break
+			}
+			if res.Status == manifest.Partial {
+				depPartial = true
+				depReason = fmt.Sprintf("dependency %s partial", dep)
+			}
+		}
+		if !depOK {
+			captureResults[c.Name()] = manifest.StageResult{
+				Stage: c.Name(), Kind: manifest.KindCapture,
+				Status: manifest.Skipped, Reason: depReason,
+				Determinism: manifest.Determinism(c.Determinism()),
+				AutoAdded:   cl.autoAdded[c.Name()],
+			}
+			continue
+		}
 		rec, cerr := c.Capture(ctx, capture.Input{
 			Target:        r.cfg.Target,
 			Scope:         r.cfg.Scope,
@@ -119,9 +142,14 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		case "failed":
 			status = manifest.Failed
 		}
+		reason := rec.Notes
+		if status == manifest.Complete && depPartial {
+			status = manifest.Partial
+			reason = depReason
+		}
 		captureResults[c.Name()] = manifest.StageResult{
 			Stage: c.Name(), Kind: manifest.KindCapture,
-			Status: status, Reason: rec.Notes,
+			Status: status, Reason: reason,
 			Determinism: manifest.Determinism(c.Determinism()),
 			AutoAdded:   cl.autoAdded[c.Name()],
 		}
@@ -386,7 +414,10 @@ func (r *Runner) resolveClosure() (*closure, error) {
 		if _, dup := selectedTools[tool.Name]; dup {
 			return nil, fmt.Errorf("profile: duplicate tool %q", tool.Name)
 		}
-		if tool.TargetKind != "" && r.cfg.Target.Kind != tool.TargetKind {
+		if !tool.AllowsTarget(r.cfg.Target.Kind) {
+			if len(tool.TargetKinds) > 0 {
+				return nil, fmt.Errorf("profile: tool %q requires target %s", tool.Name, tool.TargetDescription())
+			}
 			return nil, fmt.Errorf("profile: tool %q requires target %q", tool.Name, tool.TargetKind)
 		}
 		if tool.RequiresActive && (r.cfg.Scope == nil || !r.cfg.Scope.Active) {
