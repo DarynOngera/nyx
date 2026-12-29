@@ -48,7 +48,7 @@ func TestHTTPTimeoutAppliesPerRequest(t *testing.T) {
 
 func TestHTTPTimeoutIsPerRequestNotPerChain(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
 	}))
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
@@ -60,7 +60,9 @@ func TestHTTPTimeoutIsPerRequestNotPerChain(t *testing.T) {
 		Paths: []string{"/a", "/b"},
 	}
 	in, _ := testTLSInput(t, srv, sc, nil)
-	in.Timeout = 65 * time.Millisecond
+	// Three requests take ~360ms total; a per-chain 300ms timeout would abort
+	// the third, while a per-request timeout lets every request finish.
+	in.Timeout = 300 * time.Millisecond
 	in.Concurrency = 1
 	rec, err := (HTTP{}).Capture(context.Background(), in)
 	if err != nil {
