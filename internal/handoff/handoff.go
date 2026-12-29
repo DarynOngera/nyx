@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -51,9 +52,19 @@ func LoadConfig() (*Config, error) {
 	return &c, nil
 }
 
-// Run executes the handoff for each digest part.
+// Run executes the handoff for each digest part. Run paths are derived from
+// each digest part when it lives in a run's digest directory.
 // Locality defaults to "cloud" so local-only refuses an unqualified handoff.
 func (e Entry) Run(digestParts []string, localOnly bool) error {
+	return e.RunIn("", digestParts, localOnly)
+}
+
+// RunIn executes the handoff for each digest part with an explicit run
+// directory. Placeholders {digest}, {run}, {observations} and {manifest} are
+// replaced with absolute paths; unknown placeholders are passed through
+// unchanged. Locality defaults to "cloud" so local-only refuses an unqualified
+// handoff.
+func (e Entry) RunIn(runDir string, digestParts []string, localOnly bool) error {
 	locality := e.Model
 	if locality == "" {
 		locality = "cloud"
@@ -64,18 +75,38 @@ func (e Entry) Run(digestParts []string, localOnly bool) error {
 	if len(e.Argv) == 0 {
 		return fmt.Errorf("handoff argv is empty")
 	}
-	for _, part := range digestParts {
+	var absRun string
+	if runDir != "" {
+		abs, err := filepath.Abs(runDir)
+		if err != nil {
+			return fmt.Errorf("handoff run path: %w", err)
+		}
+		absRun = abs
+	}
+	parts := digestParts
+	if !usesDigestPlaceholder(e.Argv) && len(parts) > 1 {
+		// Run-level placeholders ({run}, {observations}, {manifest}) describe
+		// the run as a whole, so do not invoke the command once per part.
+		parts = parts[:1]
+	}
+	for _, part := range parts {
 		abs, err := filepath.Abs(part)
 		if err != nil {
 			return fmt.Errorf("handoff digest path: %w", err)
 		}
+		run := absRun
+		if run == "" {
+			run = deriveRunDir(abs)
+		}
+		vals := map[string]string{
+			"{digest}":       abs,
+			"{run}":          run,
+			"{observations}": filepath.Join(run, "observations.jsonl"),
+			"{manifest}":     filepath.Join(run, "manifest.json"),
+		}
 		argv := make([]string, len(e.Argv))
 		for i, a := range e.Argv {
-			if a == "{digest}" {
-				argv[i] = abs
-			} else {
-				argv[i] = a
-			}
+			argv[i] = expandHandoffArg(a, vals)
 		}
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = e.Dir
@@ -87,6 +118,35 @@ func (e Entry) Run(digestParts []string, localOnly bool) error {
 		}
 	}
 	return nil
+}
+
+func deriveRunDir(absDigest string) string {
+	parent := filepath.Dir(absDigest)
+	if filepath.Base(parent) == "digest" {
+		return filepath.Dir(parent)
+	}
+	return parent
+}
+
+func usesDigestPlaceholder(argv []string) bool {
+	for _, a := range argv {
+		if strings.Contains(a, "{digest}") {
+			return true
+		}
+	}
+	return false
+}
+
+func expandHandoffArg(arg string, vals map[string]string) string {
+	if v, ok := vals[arg]; ok {
+		return v
+	}
+	return strings.NewReplacer(
+		"{digest}", vals["{digest}"],
+		"{run}", vals["{run}"],
+		"{observations}", vals["{observations}"],
+		"{manifest}", vals["{manifest}"],
+	).Replace(arg)
 }
 
 func handoffEnv() []string {

@@ -56,6 +56,10 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 			return nil, 3, err
 		}
 	}
+	cl, err := r.resolveClosure()
+	if err != nil {
+		return nil, 3, err
+	}
 	if err := os.MkdirAll(r.cfg.RunDir, 0o700); err != nil {
 		return nil, 1, err
 	}
@@ -69,10 +73,6 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 		return nil, 3, err
 	}
 	identities, err := resolveIdentities(r.cfg.Scope)
-	if err != nil {
-		return nil, 3, err
-	}
-	cl, err := r.resolveClosure()
 	if err != nil {
 		return nil, 3, err
 	}
@@ -168,6 +168,7 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 				Status: manifest.Skipped, Reason: depReason,
 				Determinism:    manifest.Determinism(a.Determinism()),
 				RuleSetVersion: a.RuleSetVersion(),
+				AutoAdded:      cl.autoAdded[a.Name()],
 			}
 			continue
 		}
@@ -192,6 +193,7 @@ func (r *Runner) Run(ctx context.Context) (*manifest.Manifest, int, error) {
 			Status: status, Reason: reason,
 			Determinism:    manifest.Determinism(a.Determinism()),
 			RuleSetVersion: a.RuleSetVersion(),
+			AutoAdded:      cl.autoAdded[a.Name()],
 		}
 		if status != manifest.Failed {
 			allObs = append(allObs, workerObs...)
@@ -374,15 +376,66 @@ func (r *Runner) resolveClosure() (*closure, error) {
 		byCapturer[c.Name()] = c
 	}
 
+	selectedTools := map[string]rules.Tool{}
+	var toolOrder []rules.Tool
+	for _, name := range r.cfg.Profile.Tools {
+		tool, ok := rules.ToolByName(name)
+		if !ok {
+			return nil, fmt.Errorf("profile: unknown tool %q", name)
+		}
+		if _, dup := selectedTools[tool.Name]; dup {
+			return nil, fmt.Errorf("profile: duplicate tool %q", tool.Name)
+		}
+		if tool.TargetKind != "" && r.cfg.Target.Kind != tool.TargetKind {
+			return nil, fmt.Errorf("profile: tool %q requires target %q", tool.Name, tool.TargetKind)
+		}
+		if tool.RequiresActive && (r.cfg.Scope == nil || !r.cfg.Scope.Active) {
+			return nil, fmt.Errorf("profile: tool %q requires scope active: true", tool.Name)
+		}
+		if tool.RequiresExecute && (r.cfg.Scope == nil || !r.cfg.Scope.Execute) {
+			return nil, fmt.Errorf("profile: tool %q requires scope execute: true", tool.Name)
+		}
+		if tool.RequiresHTTPS {
+			u, perr := url.Parse(r.cfg.Target.Origin)
+			if perr != nil || u.Scheme != "https" {
+				return nil, fmt.Errorf("profile: tool %q requires an https target", tool.Name)
+			}
+		}
+		selectedTools[tool.Name] = tool
+		toolOrder = append(toolOrder, tool)
+	}
+
 	cl := &closure{autoAdded: map[string]bool{}}
 	needCaptures := map[string]bool{}
+	explicitAnalyzers := map[string]bool{}
 
 	for _, name := range r.cfg.Profile.Analyze {
+		if tool, ok := rules.ToolForAnalyzer(name); ok {
+			if _, selected := selectedTools[tool.Name]; !selected {
+				return nil, fmt.Errorf("profile: analyzer %q requires tool %q", name, tool.Name)
+			}
+		}
 		a, ok := byAnalyzer[name]
 		if !ok {
 			return nil, fmt.Errorf("profile: unknown analyzer %q", name)
 		}
+		if explicitAnalyzers[name] {
+			continue
+		}
+		explicitAnalyzers[name] = true
 		cl.analyzers = append(cl.analyzers, a)
+	}
+	for _, tool := range toolOrder {
+		if explicitAnalyzers[tool.Analyzer] {
+			continue
+		}
+		a, ok := byAnalyzer[tool.Analyzer]
+		if !ok {
+			return nil, fmt.Errorf("profile: tool %q analyzer %q is not registered", tool.Name, tool.Analyzer)
+		}
+		explicitAnalyzers[tool.Analyzer] = true
+		cl.analyzers = append(cl.analyzers, a)
+		cl.autoAdded[tool.Analyzer] = true
 	}
 
 	var visit func(name string)

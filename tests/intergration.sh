@@ -122,6 +122,122 @@ $NYX digest "$DIR/run-m3" --baseline "$DIR/run-m2"
 python3 -m json.tool "$DIR/run-m3/digest/001.json" | head -30
 
 echo
+echo "=== M4: local handoff path placeholders ==="
+cat > "$DIR/handoffs-local.yaml" <<EOF
+handoffs:
+  localpaths:
+    dir: $DIR
+    argv: [sh, -c, 'test -f "\$1" && test -f "\$2" && test -f "\$3" && test -f "\$4"', sh, "{run}/manifest.json", "{observations}", "{manifest}", "{digest}"]
+    models: local
+EOF
+NYX_HANDOFFS="$DIR/handoffs-local.yaml" $NYX handoff localpaths "$DIR/run-m3"
+echo "PASS: handoff placeholders resolve to absolute run files"
+
+echo
+echo "=== M4.2: external tools with contained fake binaries ==="
+mkdir -p "$DIR/bin"
+cat > "$DIR/bin/httpx" <<'FAKEHTTPX'
+#!/bin/sh
+list=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -l) list="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+python3 - "$list" <<'PY'
+import json, sys, urllib.parse
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line:
+        continue
+    u = urllib.parse.urlparse(line)
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    print(json.dumps({
+        "url": line, "path": path, "status_code": 200,
+        "content_type": "text/html", "title": "fixture",
+        "webserver": "fake", "tech": ["Go"], "failed": False,
+    }))
+PY
+FAKEHTTPX
+cat > "$DIR/bin/testssl.sh" <<'FAKETESTSSL'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --jsonfile-pretty) out="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[ -n "$out" ] || exit 2
+cat > "$out" <<'JSON'
+{
+  "Invocation": "testssl.sh fake",
+  "scanResult": [{
+    "targetHost": "127.0.0.1", "ip": "127.0.0.1", "port": "8443", "service": "HTTP",
+    "protocols": [
+      {"id":"TLS1_2","severity":"OK","finding":"offered"},
+      {"id":"TLS1_1","severity":"HIGH","finding":"offered"},
+      {"id":"SSLv3","severity":"CRITICAL","finding":"not offered"}
+    ],
+    "ciphers": [{"id":"cipherlist_STRONG_FS","severity":"OK","finding":"offered"}],
+    "serverDefaults": [
+      {"id":"cert_keySize","severity":"INFO","finding":"EC 256 bits"},
+      {"id":"cert_chain_of_trust","severity":"HIGH","finding":"VULNERABLE"}
+    ],
+    "vulnerabilities": [{"id":"heartbleed","severity":"CRITICAL","finding":"VULNERABLE"}]
+  }]
+}
+JSON
+FAKETESTSSL
+chmod +x "$DIR/bin/httpx" "$DIR/bin/testssl.sh"
+
+cat > "$DIR/scope-tools.yaml" <<EOF
+assessment_id: "test-tools"
+authorization_reference: "test"
+allowed_hosts: ["127.0.0.1"]
+allowed_networks: ["127.0.0.0/8"]
+active: true
+execute: false
+data_policy: local-only
+paths: [/api/me, /api/orders]
+EOF
+cat > "$DIR/profile-tools.yaml" <<EOF
+target: web
+analyze: [headers]
+tools: [httpx, testssl]
+limits:
+  rate_per_minute: 6000
+  concurrency: 1
+  timeout: 5s
+  digest_max_bytes: 4000
+  digest_max_parts: 3
+EOF
+PATH="$DIR/bin:$PATH" $NYX run --profile "$DIR/profile-tools.yaml" --scope "$DIR/scope-tools.yaml" \
+    --target https://127.0.0.1:8443 --out "$DIR/run-tools"
+
+python3 - "$DIR/run-tools" <<'PY'
+import json, sys, pathlib
+run = pathlib.Path(sys.argv[1])
+m = json.load(open(run / "manifest.json"))
+assert m["status"] == "complete", m["status"]
+stages = {s["stage"]: s for s in m["stages"]}
+for name in ("httpx", "testssl", "httpx_facts", "testssl_facts"):
+    assert name in stages, f"missing stage {name}"
+    assert stages[name]["status"] == "complete", (name, stages[name])
+    assert stages[name].get("auto_added") is True, (name, stages[name])
+obs = (run / "observations.jsonl").read_text()
+assert '"rule":"web.httpx.endpoint"' in obs
+assert '"rule":"web.testssl.tls"' in obs
+assert '"protocols_offered":["TLS1_1","TLS1_2"]' in obs
+for forbidden in ("VULNERABLE", "CRITICAL", "heartbleed", "severity"):
+    assert forbidden not in obs, f"verdict leaked: {forbidden}"
+print("PASS: tools produced fact-only observations with auto-added stages")
+PY
+
+echo
 echo "=== M4: handoff refusal under local-only ==="
 cat > "$DIR/handoffs.yaml" <<EOF
 handoffs:

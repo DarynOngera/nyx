@@ -45,3 +45,30 @@ func FuzzDecodeStrict(f *testing.F) {
 		_ = decodeStrict(data, &p)
 	})
 }
+
+func TestLoadAcceptsToolsList(t *testing.T) {
+	path := writeProfileFile(t, `target: web
+analyze: [headers]
+tools: [httpx, testssl]
+`)
+	p, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Tools) != 2 || p.Tools[0] != "httpx" || p.Tools[1] != "testssl" {
+		t.Fatalf("tools = %#v", p.Tools)
+	}
+}
+
+func TestLoadRejectsDuplicateOrInvalidToolName(t *testing.T) {
+	for _, body := range []string{
+		"target: web\nanalyze: [headers]\ntools: [httpx, httpx]\n",
+		"target: web\nanalyze: [headers]\ntools: [\"\"]\n",
+		"target: web\nanalyze: [headers]\ntools: [\"http x\"]\n",
+	} {
+		path := writeProfileFile(t, body)
+		if _, err := Load(path); err == nil {
+			t.Errorf("profile accepted invalid tools list: %q", body)
+		}
+	}
+}

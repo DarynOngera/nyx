@@ -10,6 +10,8 @@ var interests = map[string]int{
 	"web.header.xfo":             1,
 	"web.header.referrer_policy": 1,
 	"web.redirect.hop":           1,
+	"web.httpx.endpoint":         1,
+	"web.testssl.tls":            1,
 	"binary.identify":            0,
 }
 

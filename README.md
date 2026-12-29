@@ -48,7 +48,15 @@ Exit codes: `0` complete, `1` error, `2` incomplete, `3` refused.
 
 **Scope** says what you are allowed to do: authorization reference, time window, hosts, networks, paths, identities and data policy. Private and loopback addresses must be listed in `allowed_networks`. `allowed_hosts`, `excluded_hosts` and `exclude` are enforced before traffic is sent and on every redirect and session check.
 
-**Profile** says what to run: target type, analyzers and limits. `rate_per_minute` applies to all target-facing requests, `timeout` applies to each request, and `concurrency` bounds parallel independent requests. YAML files reject unknown fields and trailing documents.
+**Profile** says what to run: target type, analyzers, opt-in external tools and limits. `rate_per_minute` applies to all target-facing requests, `timeout` applies to each request, and `concurrency` bounds parallel independent requests. YAML files reject unknown fields and trailing documents.
+
+**External tools** are opt-in via the profile `tools` list and run in a contained helper with network policy/rate-limit relaying, allowlisted environment, bounded output and hashed raw artifacts. Currently `httpx` and `testssl` are implemented for web targets with `active: true`; see [NYX_TOOLS.md](NYX_TOOLS.md) for containment details, fact rules and the status of all requested tools.
+
+```yaml
+target: web
+analyze: [headers, cookies]
+tools: [httpx, testssl]
+```
 
 **Authenticated runs** add identities to the scope. Secrets are referenced, never written in the file:
 
@@ -72,6 +80,8 @@ handoffs:
     models: local # "cloud" is refused when data_policy is local-only
 ```
 
+Placeholders `{digest}`, `{run}`, `{observations}` and `{manifest}` are replaced with absolute paths. A command using `{digest}` runs once per digest part; a command using only run-level placeholders runs once per run. Handoff commands receive only the allowlisted environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`); cloud handoffs are refused for `local-only` runs regardless of environment overrides.
+
 ## Output
 
 ```text
@@ -93,6 +103,7 @@ Treat run directories as sensitive: raw captures and artifacts can contain token
 - **Baseline digest output location:** design section 8.2 calls for writing a digest against a baseline outside the run directory; no flag or output mechanism was added in 4.1, so `digest` updates the run directory in place.
 - **No link crawling:** anonymous capture requests `/` plus configured paths only.
 - **All-request-failed status:** the capture stage is recorded as `failed` and dependents as `skipped`; the run exits `2` (incomplete).
+- **External tool containment:** filesystem access is not chrooted; only install trusted tool binaries. Raw tool artifacts are unredacted under D-05.
 
 ## Development
 

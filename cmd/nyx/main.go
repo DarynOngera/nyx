@@ -24,12 +24,16 @@ import (
 	"nyx/internal/runner"
 	"nyx/internal/scope"
 	"nyx/internal/target"
+	"nyx/internal/toolrun"
 	"nyx/internal/worker"
 )
 
 const version = "0.4.0-dev"
 
 func main() {
+	if handled, code := toolrun.MaybeHelper(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "__worker" {
 		os.Exit(worker.Main(os.Args[2:]))
 	}
@@ -314,7 +318,7 @@ func runHandoff(name, runDir string) error {
 	if len(parts) == 0 {
 		return fmt.Errorf("no digest parts in %s", runDir)
 	}
-	return entry.Run(parts, localOnly)
+	return entry.RunIn(runDir, parts, localOnly)
 }
 
 func manifestLocalOnly(m *manifest.Manifest) (bool, error) {
