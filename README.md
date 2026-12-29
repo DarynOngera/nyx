@@ -2,7 +2,7 @@
 
 Reproducible security triage for web applications and binaries, on Linux. One command, one target, one run directory of facts you can diff and hand to the next step.
 
-> **Pre-release (0.4.0-dev). Do not use on client systems yet.** Milestone 4.1 hardening is applied, but raw captures and artifacts still contain credentials and target data (D-05, no redaction). Treat every run directory as a credential store. See [Known issues](#known-issues).
+> **Pre-release (0.4.0-dev). Do not use on client systems yet.** Raw captures and artifacts contain credentials and target data (D-05, no redaction). Treat every run directory as a credential store. See [Known issues](#known-issues).
 
 Use it only on systems you are authorized to test.
 
@@ -50,7 +50,7 @@ Exit codes: `0` complete, `1` error, `2` incomplete, `3` refused.
 
 **Profile** says what to run: target type, analyzers, opt-in external tools and limits. `rate_per_minute` applies to all target-facing requests, `timeout` applies to each request, and `concurrency` bounds parallel independent requests. YAML files reject unknown fields and trailing documents.
 
-**External tools** are opt-in via the profile `tools` list and run in a contained helper with network policy/rate-limit relaying, allowlisted environment, bounded output and hashed raw artifacts. Milestone 4.2 implements the requested web, binary, source/dependency and dynamic adapters: `httpx`, `whatweb`, `testssl`, `sslyze`, `katana`, `ffuf`, `schemathesis`, `nuclei`, `zap`, `wapiti`, `nmap`, `capa`, `yara-x`, `floss`, `gitleaks`, `syft`, `grype`, `osv-scanner`, `strace` and `frida`. Web tools require `target: web` and `active: true` (`testssl` and `sslyze` also require an `https` origin); local binary adapters require an `elf` or `pe` target; `strace` and `frida` additionally require `execute: true` and a disposable VM. See [NYX_TOOLS.md](NYX_TOOLS.md) for containment details, fixed invocations, fact rules, limitations and status of every requested tool.
+**External tools** are opt-in via the profile `tools` list and run in a contained helper with network policy/rate-limit relaying, allowlisted environment, bounded output and hashed raw artifacts. Available web, binary, source/dependency and dynamic adapters are `httpx`, `whatweb`, `testssl`, `sslyze`, `katana`, `ffuf`, `schemathesis`, `nuclei`, `zap`, `wapiti`, `nmap`, `capa`, `yara-x`, `floss`, `gitleaks`, `syft`, `grype`, `osv-scanner`, `strace` and `frida`. Web tools require `target: web` and `active: true` (`testssl` and `sslyze` also require an `https` origin); local binary adapters require an `elf` or `pe` target; `strace` and `frida` additionally require `execute: true` and a disposable VM. See [NYX_TOOLS.md](NYX_TOOLS.md) for containment details, fixed invocations, fact rules and limitations.
 
 ```yaml
 target: web
@@ -100,7 +100,7 @@ Treat run directories as sensitive: raw captures and artifacts can contain token
 ## Known issues
 
 - **No redaction before write (D-05 retained):** supplied secrets are masked in observations, digests, manifests and captures metadata, and are excluded from handoff environments, but raw response artifacts can still contain them. Do not share run directories without reviewing them.
-- **Baseline digest output location:** design section 8.2 calls for writing a digest against a baseline outside the run directory; no flag or output mechanism was added in 4.1, so `digest` updates the run directory in place.
+- **Baseline digest output location:** design section 8.2 calls for writing a digest against a baseline outside the run directory; `digest` updates the run directory in place and has no external output option.
 - **No link crawling:** anonymous capture requests `/` plus configured paths only.
 - **All-request-failed status:** the capture stage is recorded as `failed` and dependents as `skipped`; the run exits `2` (incomplete).
 - **External tool containment:** filesystem access is not chrooted; only install trusted tool binaries. Raw tool artifacts are unredacted under D-05. `strace` and `frida` execute the target and must only be used with `execute: true` inside a disposable VM. The contained environment has no outbound network, so Grype and OSV-Scanner vulnerability lookups require locally provisioned data; OSV-Scanner's `scan source` semantics also expect a source directory/lockfile rather than a single binary.
