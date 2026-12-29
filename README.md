@@ -50,7 +50,22 @@ Exit codes: `0` complete, `1` error, `2` incomplete, `3` refused.
 
 **Profile** says what to run: target type, analyzers, opt-in external tools and limits. `rate_per_minute` applies to all target-facing requests, `timeout` applies to each request, and `concurrency` bounds parallel independent requests. YAML files reject unknown fields and trailing documents.
 
-**External tools** are opt-in via the profile `tools` list and run in a contained helper with network policy/rate-limit relaying, allowlisted environment, bounded output and hashed raw artifacts. Available web, binary, source/dependency and dynamic adapters are `httpx`, `whatweb`, `testssl`, `sslyze`, `katana`, `ffuf`, `schemathesis`, `nuclei`, `zap`, `wapiti`, `nmap`, `capa`, `yara-x`, `floss`, `gitleaks`, `syft`, `grype`, `osv-scanner`, `strace` and `frida`. Web tools require `target: web` and `active: true` (`testssl` and `sslyze` also require an `https` origin); local binary adapters require an `elf` or `pe` target; `strace` and `frida` additionally require `execute: true` and a disposable VM. See [NYX_TOOLS.md](NYX_TOOLS.md) for containment details, fixed invocations, fact rules and limitations.
+**External tools** are opt-in via the profile `tools` list and run in a contained helper with network policy/rate-limit relaying, allowlisted environment, bounded output and hashed raw artifacts.
+
+| Area | Adapters | Requirements |
+| --- | --- | --- |
+| Web fingerprint | `httpx`, `whatweb` | `target: web`, `active: true` |
+| TLS | `testssl`, `sslyze` | `target: web`, `active: true`, `https` origin |
+| Endpoints | `katana`, `ffuf` | `target: web`, `active: true` |
+| APIs | `schemathesis` | `target: web`, `active: true` |
+| Known issues | `nuclei`, `zap`, `wapiti` | `target: web`, `active: true` |
+| Network | `nmap` | `target: web`, `active: true` |
+| Binary capability | `capa`, `yara-x`, `floss` | `target: elf` or `pe` |
+| Secrets | `gitleaks` | `target: elf` or `pe` |
+| Dependencies | `syft`, `grype`, `osv-scanner` | `target: elf` or `pe` |
+| Dynamic analysis | `strace`, `frida` | `target: elf` or `pe`, `execute: true`, disposable VM |
+
+See [NYX_TOOLS.md](NYX_TOOLS.md) for containment details, fixed invocations, fact rules and limitations.
 
 ```yaml
 target: web
